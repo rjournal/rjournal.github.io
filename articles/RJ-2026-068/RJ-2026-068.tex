@@ -1,0 +1,1332 @@
+% !TeX root = RJwrapper.tex
+\title{alphaN: Calibrating Significance Levels to Bayes Factors for Regression Models in R}
+
+
+\author{by Jesper N. Wulff and Luke Taylor}
+
+\maketitle
+
+\abstract{%
+The fixed significance threshold of 0.05 ignores sample size: with large samples, a p-value just below 0.05 can constitute evidence for the null hypothesis, a phenomenon known as Lindley's paradox. The alphaN package implements a Bayesian/frequentist compromise that sets the significance level for a regression-coefficient test as a decreasing function of the sample size, calibrated so that, under the calibrating prior, a significant result corresponds to a Bayes factor at or above a chosen target. The package calibrates alpha to the approximated adjusted fractional Bayes factor under four prior fractions, one of which is Jeffreys' approximate Bayes factor, and to the effect-size and moment Bayes factors of Klauer, Meyer-Grant, and Kellen (2025), which are exact under the normal linear model, for single coefficients and for joint F tests; the Klauer priors center the alternative on a researcher-chosen effect size. We present the statistical framework, the package API, the numerical implementation of the Bayes-factor inversion, guidance on choosing among calibration methods, and a companion Shiny application for non-R users.
+}
+
+\section{Introduction}\label{introduction}
+
+Null-hypothesis significance testing with a fixed threshold of \(\alpha = 0.05\)
+treats a sample of 50 and a sample of 50,000 identically, yet the evidential
+meaning of ``\(p < 0.05\)'' changes dramatically with \(n\): in large samples a
+\(p\)-value just below 0.05 can be \emph{evidence for} the null hypothesis
+\citep{lindleySTATISTICALPARADOX1957}. Indeed, the verbal grades of ``surprise''
+conventionally attached to \(p\)-values (``strong surprise'' for
+\(0.001 < p \le 0.01\), for example) line up with the like-named grades of
+evidence for Bayes factors only around an effective sample size of eight;
+in any larger sample, the same \(p\)-value speaks more softly
+\citep{austExtractingBayesianEvidence2026}. Here and throughout, the grades of
+evidence are those of Jeffreys' scale as relabeled by
+\citet{leeBayesianCognitiveModeling2013}: a Bayes factor between 1 and 3 is
+anecdotal evidence, between 3 and 10 moderate, between 10 and 30 strong,
+between 30 and 100 very strong, and above 100 extreme. Proposals to
+address the mismatch between \(p\)-values and evidence include
+making the significance level adaptive in the sample size
+\citep{perezChangingStatisticalSignificance2014, mudgeSettingOptimalAlpha2012}, lowering the default threshold to 0.005
+\citep{johnsonRevisedStandardsStatistical2013, benjaminRedefineStatisticalSignificance2018}, replacing the
+prespecified alpha by a data-driven one based on e-values
+\citep{grunwaldNeymanPearsonEvalues2024}, and justifying
+alpha case by case \citep{lakensJustifyYourAlpha2018}. Within that justification
+program, \citet{maierJustifyYourAlpha2022} propose a Bayesian/frequentist
+compromise: choose the alpha level so that a significant result corresponds
+to a target Bayes factor, which makes alpha a decreasing function of the
+sample size. Their implementation, the \CRANpkg{JustifyAlpha} package, covers
+simple \(t\) tests and ANOVA. \citet{wulffHowWhyAlpha2024} extend the compromise to
+tests of single coefficients in all standard generalized linear models (GLMs;
+linear, logistic, Poisson, and so on) through the approximated adjusted
+fractional Bayes factor, and the \CRANpkg{alphaN} package implements that
+extension. The package further calibrates alpha to the effect-size and moment
+Bayes factors of \citet{klauerBayesFactorsHypothesis2025} (exact under the normal
+linear model), whose priors center the alternative on an effect size the
+researcher chooses, for single coefficients and for joint tests of several
+coefficients.
+
+\begin{verbatim}
+# Alpha for a regression coefficient test at n = 1000, targeting BF = 3
+alphaN(n = 1000, BF = 3, method = "JAB")
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.002549145
+\end{verbatim}
+
+\section{Statistical background}\label{statistical-background}
+
+\subsection{Approximate Bayes factors from prior fractions}\label{approximate-bayes-factors-from-prior-fractions}
+
+Consider a regression model estimated by maximum likelihood and a two-sided
+test of \(H_0\colon \beta_j = 0\) against \(H_1\colon \beta_j \neq 0\) for a single
+coefficient, with Wald statistic
+\(z = \hat\beta_j / \widehat{\mathrm{se}}(\hat\beta_j)\). The Bayes factor
+\(\mathrm{BF}_{10}\) is the factor by which the data shift the prior odds of
+\(H_1\) against \(H_0\); computing it requires a prior for \(\beta_j\) under \(H_1\).
+Under standard large-sample theory, the posterior of \(\beta_j\) is
+approximately normal with mean \(\hat\beta_j\) and variance
+\(\widehat{\mathrm{se}}^2\). Rather than eliciting a subjective prior, the
+fractional-prior approach of \citet{ohaganFractionalBayesFactors1995} constructs the prior from a fraction
+\(b \in (0, 1]\) of the information in the likelihood, which here yields a
+normal prior with variance \(\widehat{\mathrm{se}}^2/b\). Centering that prior
+on the null value rather than on \(\hat\beta_j\) \citep{mulderPriorAdjustedDefault2014} gives the
+approximated adjusted fractional Bayes factor \citep{guApproximatedAdjustedFractional2018}
+
+\begin{equation}
+\mathrm{BF}_{10}(b) \;=\; \sqrt{b}\; \exp\!\big(z^{2}/2\big).
+\label{eq:aafbf}
+\end{equation}
+
+The route to this formula is a Savage--Dickey density ratio, not an ordinary
+conjugate marginal-likelihood calculation: the Bayes factor is the prior
+density at the null divided by the posterior density at the null, and with
+the fractional prior above and the large-sample posterior these densities
+are \(\sqrt{b}/(\widehat{\mathrm{se}}\sqrt{2\pi})\) and
+\(\exp(-z^{2}/2)/(\widehat{\mathrm{se}}\sqrt{2\pi})\); Appendix 2 of
+\citet{wulffHowWhyAlpha2024} spells out the steps. Treating the posterior as
+unaffected by the fractional prior's own information is the approximation
+the name records: the conjugate calculation with the same prior carries
+additional \((1 + b)\) factors,
+\(\sqrt{b/(1+b)}\, \exp\{(z^{2}/2)/(1+b)\}\), and agrees with the display up
+to a relative error of order \(b\).
+
+With \(b = 1/n\), the prior carries the information of a single typical
+observation {[}the unit-information prior; \citet{kassReferenceBayesianTest1995}; \citet{kassBayesFactors1995}{]}, and
+\(\mathrm{BF}_{10}(1/n)\) is Jeffreys' approximate Bayes factor (JAB), whose
+reciprocal is captured by the memorable ``\(3p\sqrt{n}\)'' rule of
+\citet{wagenmakersApproximateObjectiveBayes2022} and which agrees asymptotically with the Bayesian information
+criterion \citep{schwarzEstimatingDimensionModel1978}. The approximation's
+accuracy is not merely asymptotic: across more than 700 published tests, JAB
+tracks exact default Bayes factors closely \citep{austExtractingBayesianEvidence2026}. \CRANpkg{alphaN}
+implements four choices of the prior
+fraction:
+
+\begin{equation}
+b_{\mathrm{JAB}} = \frac{1}{n}, \qquad
+b_{\mathrm{min}} = \frac{2}{n}, \qquad
+b_{\mathrm{robust}} = \max\!\left(\frac{2}{n},\; \frac{1}{\sqrt{n}}\right),
+\label{eq:fractions}
+\end{equation}
+
+\begin{equation}
+b_{\mathrm{balanced}} =
+\max\!\left(\frac{2}{n},\;
+\min\!\left(\frac{1}{2},\; \int_0^{u} e^{-n x^{2}/4}\, \mathrm{d}x\right)\right),
+\label{eq:balanced}
+\end{equation}
+
+where \(u\) bounds the range of realistic standardized effect sizes (\(u = 1\)
+by default, set through \texttt{upper}). Because \(b_{\mathrm{JAB}}\) is the smallest
+of the four fractions, it implies
+the most skeptical prior toward \(H_1\); it is attractive when small effects are
+implausible or Type I errors are costly, and it is the package default.
+\(b_{\mathrm{min}}\) uses the minimal training sample, the smallest amount of
+data that identifies a proper prior for a single coefficient, leaving the
+maximal information for testing \citep{bergerIntrinsicBayesFactor1996a, guApproximatedAdjustedFractional2018}; it suits settings where prior
+specification is a concern. \(b_{\mathrm{robust}}\) never lets the prior use
+less than a \(1/\sqrt{n}\) fraction of the information, which stabilizes the
+underlying normal approximation when the likelihood may be misspecified and
+\(n\) is modest \citep{ohaganFractionalBayesFactors1995}. Finally, \(b_{\mathrm{balanced}}\) approximately
+equalizes Type I and Type II error rates when realistic standardized effect
+sizes are taken to be uniform on \([0, u]\)
+\citep{guErrorProbabilitiesDefault2016}; its bounds \([2/n, 1/2]\) preserve consistency of the resulting
+Bayes factor.
+
+\subsection{From a target Bayes factor to a significance level}\label{from-a-target-bayes-factor-to-a-significance-level}
+
+\citet{wulffHowWhyAlpha2024} invert this mapping: fix a target Bayes factor \(\mathrm{BF}^{*}\)
+and ask for the significance level whose rejection region contains exactly the
+outcomes with \(\mathrm{BF}_{10}(b) \ge \mathrm{BF}^{*}\). Since
+\(\mathrm{BF}_{10}(b)\) increases in \(z^{2}\), this happens precisely when
+\(z^{2} \ge 2 \log(\mathrm{BF}^{*}/\sqrt{b})\), so
+
+\begin{equation}
+\alpha(n) \;=\; 1 - F_{\chi^{2}_{1}}\!\Big(2 \log\big(\mathrm{BF}^{*} / \sqrt{b}\,\big)\Big),
+\label{eq:alphafraction}
+\end{equation}
+
+where \(F_{\chi^{2}_{1}}\) is the cumulative distribution function of the
+\(\chi^{2}_{1}\) distribution. Every prior fraction above decreases with \(n\), so
+\(\alpha(n)\) is a decreasing function of the sample size. A target of
+\(\mathrm{BF}^{*} = 1\) makes ``significant'' mean ``the data favor \(H_1\) at least
+as much as \(H_0\),'' which rules out Lindley's paradox under the calibrating
+prior; \(\mathrm{BF}^{*} = 3\) and \(10\) mark the lower bounds of moderate and
+strong evidence on the scale of \citet{leeBayesianCognitiveModeling2013} introduced
+above. Other scales draw the boundaries elsewhere: on that of
+\citet{kassBayesFactors1995}, with boundaries at 3, 20, and 150, a Bayes factor of
+10 counts as ``positive'' rather than ``strong'' evidence. \CRANpkg{alphaN} takes
+the numeric target, so the verbal labels are a reading aid, not an input.
+Because the
+mapping runs through the asymptotic \(\chi^{2}_{1}\) distribution of the Wald
+statistic, it applies, asymptotically, to coefficient tests in any GLM; in
+finite samples the calibration inherits the accuracy of the Wald
+approximation.
+
+Misspecification and dependence deserve comment. If the likelihood is
+misspecified but estimation remains consistent, as under quasi-maximum
+likelihood (ordinary least squares on a bounded outcome, say, or a Poisson
+model for an overdispersed count), the calibration still applies; the concern
+shifts to the prior, and \(b_{\mathrm{min}}\) and \(b_{\mathrm{robust}}\) exist
+precisely to make the prior less sensitive to that misspecification
+\citep{wulffHowWhyAlpha2024}. In small or sparse non-Gaussian samples the Wald
+statistic itself can be unreliable (for example, the Hauck--Donner effect in
+logistic models), and the calibration inherits that distortion along with
+any Bayes factor computed from the same statistic. Robust and cluster-robust
+standard errors pose no
+mechanical problem either: the calibrated \(\alpha(n)\) depends only on the
+sample size, so the robust Wald statistic, or its \(p\)-value, is simply
+compared against it, and \texttt{JABt()} accepts a robust statistic directly. For
+clustered data, where observations are not independent,
+\citet{wulffHowWhyAlpha2024} recommend calibrating with the total number of
+observations, which is the conservative choice, and then checking sensitivity
+with the effective sample size
+\(n_{\mathrm{e}} = n \, (\mathrm{SE}/\mathrm{SE}_{\mathrm{r}})^2\):
+the total \(n\) deflated by the squared ratio of the classical to the
+cluster-robust standard error. The helper \texttt{n\_effective()} computes it; the
+general principle that JAB should be evaluated at the effective sample size
+implied by the standard error is developed at length by \citet{austExtractingBayesianEvidence2026}.
+
+\subsection{Effect-size and moment Bayes factors}\label{effect-size-and-moment-bayes-factors}
+
+The four prior fractions differ only in how dispersed the prior is around the
+null value; none of them says \emph{which} effects the researcher actually expects.
+Building on Bayes factors defined directly on test statistics \citep{johnsonBayesFactorsBased2005},
+\citet{klauerBayesFactorsHypothesis2025} propose two prior families on the standardized effect size \(d\)
+that concentrate their mass at a prespecified effect size \(\pm d_e\), chosen by
+the researcher {[}for example, Cohen's small, medium, or large conventions;
+\citet{cohenStatisticalPowerAnalysis1988}{]}. In the one-sample and single-coefficient
+cases, both resulting Bayes factors depend on the data only through the \(t\)
+statistic; following Klauer et al., we write them \(B_{10}(t)\):
+
+\begin{equation}
+B_{10}(t) \;=\; \int
+\frac{f_{\mathrm{nct}}(t \mid n-1,\ \sqrt{n}\, d)}{f_{\mathrm{nct}}(t \mid n-1,\ 0)}\;
+\pi(d)\, \mathrm{d}d,
+\label{eq:klauerbf}
+\end{equation}
+
+where \(f_{\mathrm{nct}}(\cdot \mid a, \delta)\) is the noncentral \(t\) density
+with \(a\) degrees of freedom and noncentrality \(\delta\). The \emph{effect-size}
+prior is an equal mixture of two scaled and shifted \(t\) distributions located
+at \(\pm d_e\),
+
+\begin{equation}
+\pi_{\mathrm{ES}}(d) \;=\; \tfrac{1}{2}
+\big\{ f_{t}(d;\, \nu, -d_e, r) + f_{t}(d;\, \nu, d_e, r) \big\},
+\label{eq:priores}
+\end{equation}
+
+with \(f_{t}(\cdot;\, \nu, m, s)\) the \(t\) density with \(\nu\) degrees of
+freedom, location \(m\), and scale \(s\); this bimodal prior stands in the
+lineage of informed \(t\) tests \citep{gronauInformedBayesianTests2020}.
+Klauer et al.~recommend \(\nu = 3\) with \(r = \sqrt{(\nu - 2)/\nu}\; d_e\). The
+\emph{moment} prior multiplies a central scaled \(t\) density by \(d^{2}\) and rescales
+so that its modes sit at \(\pm d_e\),
+
+\begin{equation}
+\pi_{\mathrm{M}}(d) \;=\;
+\frac{2(\nu - 2)}{(\nu - 1)\, d_e^{2}}\; d^{2}\,
+f_{t}\!\Big(d;\, \nu,\, 0,\, d_e \sqrt{(\nu - 1)/(2\nu)}\Big),
+\label{eq:priormoment}
+\end{equation}
+
+with recommended \(\nu = 5\). Its defining feature is zero density at \(d = 0\),
+which places it among the nonlocal priors of \citet{johnsonUseNonLocalPrior2010}. As a special case, the
+effect-size prior with \(\nu = 1\), \(d_e = 0\), and an explicit scale \(r\) is a
+Cauchy prior, and \(B_{10}\) reduces to the default Jeffreys--Zellner--Siow (JZS)
+type Bayes factor of \citet{rouderBayesianTestsAccepting2009}.
+
+The formulas above are the one-sample forms, and \CRANpkg{alphaN} applies them by
+default to the test of a single regression coefficient at
+the same \(n\). \citet{klauerBayesFactorsHypothesis2025} also derive exact regression
+counterparts (their Table 4), which replace the noncentral \(t\) by a
+noncentral \(F\) evaluated at the reduced sample size \(n - p\), with
+\((q, n - p - q)\) degrees of freedom, where \(p\) is the number of parameters
+the reduced model retains: the coefficients not under test, including any
+intercept, but not the tested coefficients themselves (and this \(p\) counts
+parameters, not the \(p\)-value), and
+which measure the effect on Cohen's \(f\) scale, whose square is the \(f^2\)
+that Klauer et al.~tabulate; the package's \texttt{de} is \(f\), which coincides
+with \(d\) at \(q = 1\). For a single
+tested coefficient, the two forms differ only through that reduced sample
+size, which Klauer et al.~call the effective sample size. Supplying the \texttt{p}
+argument of \texttt{alphaN()} and \texttt{klauerBF()} makes the single-coefficient
+calibration exact for the normal linear model: the \(t\) form then runs at
+\(n - p\), which is exactly the regression case. The default (\texttt{p\ =\ 0}) is a
+conservative large-sample approximation in the same spirit as the Wald
+asymptotics behind the prior-fraction family: it yields the smaller alpha,
+and at a target of \(\mathrm{BF}^{*} = 3\) with \(d_e = 0.5\) the difference is
+about 5\% of the alpha level at \(n = 50\) with three retained
+parameters (18\% with ten), below 0.6\% by
+\(n = 1{,}000\) even with ten, and negligible beyond. The
+\texttt{q} argument extends the calibration to joint \(F\) tests of \(q\) coefficients
+through the noncentral-\(F\) forms of Klauer et al.'s Table 4, implemented
+natively, including their Gaussian hypergeometric term, and validated against
+the printed effect-size and moment Bayes factors in their Table 8.
+
+These scales have direct sample counterparts that make a regression target
+such as \(d_e = 0.5\) concrete. The single-coefficient effect is estimated by
+\(\hat d = t/\sqrt{n}\), the partial standardized coefficient: the
+coefficient scaled by the standard deviation of the regressor net of the
+other covariates, per residual standard deviation. Partial
+\(R^2 = t^2/(t^2 + n - p - 1)\) connects the same statistic to variance
+explained, with the residual degrees of freedom \(n - p - 1\) in the
+denominator, and Cohen's \(f\) follows through
+\(f^2 = \text{partial } R^2/(1 - \text{partial } R^2) = t^2/(n - p - 1)\):
+\(\hat d\) and \(\hat f\) are the same quantity up to the sample-size
+convention, total \(n\) against residual degrees of freedom.
+
+A second boundary concerns the model family.
+\citet{klauerBayesFactorsHypothesis2025} derive these Bayes factors under the normal
+linear model: \(t\) tests, linear regression, and ANOVA. The derivations do not
+carry over exactly to other GLMs, and we do not formally establish an
+extension here. The calibration can still be carried over in an asymptotic
+sense (the Wald statistic of a GLM coefficient is asymptotically standard
+normal, and the noncentral-\(t\)
+density ratio converges to the normal limit that the implementation itself
+uses beyond \(n - p = 5 \times 10^{4}\)), but the targeted effect size then
+lives on the Wald scale \(\delta/\sqrt{n}\) rather than on Cohen's original
+scale. For non-Gaussian models at modest \(n\) we therefore recommend the
+prior-fraction calibrations, which rest directly on the Wald approximation.
+
+Three sample sizes can therefore enter a calibration, and they answer
+different questions. The total \(n\) is the default input throughout and all
+the prior-fraction family needs. The reduced sample size \(n - p\), supplied
+through \texttt{p}, makes the effect-size and moment calibrations exact for the
+normal linear model. The cluster-effective
+\(n_{\mathrm{e}} = n\,(\mathrm{SE}/\mathrm{SE}_{\mathrm{r}})^2\) of the
+clustered-data discussion above is a sensitivity check on \(n\) itself and
+applies to every method; it corrects for dependence between observations,
+not for the parameter count, so the two adjustments are distinct and can
+co-occur.
+
+\CRANpkg{alphaN} inverts these Bayes factors into significance
+levels, a calibration that, to our knowledge, has not previously been used
+as an alpha-setting method. For a single coefficient (\(q = 1\)), \(B_{10}(t)\)
+increases in \(|t|\), so there is a unique critical value
+\(t_{\mathrm{crit}}\) with \(B_{10}(t_{\mathrm{crit}}) = \mathrm{BF}^{*}\), and,
+writing \(M = n - p\) for the reduced sample size (\(M = n\) at the default
+\(p = 0\)),
+
+\begin{equation}
+\alpha(n) \;=\; 2\, \Pr\big(T_{M-1} \ge t_{\mathrm{crit}}\big),
+\label{eq:alphaklauer}
+\end{equation}
+
+with \(T_{M-1}\) a central \(t\) variate. A joint test runs the same argument
+through the \(F\) form: \(B_{10}(F)\) increases in \(F\), and the calibrated
+level is the one-sided tail \(\Pr(F_{q,\, M-q} \ge F_{\mathrm{crit}})\). If
+\(B_{10}(0) \ge \mathrm{BF}^{*}\) already holds, every outcome meets the
+target and \(\alpha = 1\). A returned alpha of 1 therefore signals that the evidence
+target is met vacuously at this \(n\) and prior, and should prompt a larger
+target or a different calibration rather than routine rejection. Unlike in
+the prior-fraction family, there is no closed form; the numerical scheme is
+described in the Implementation section. Because the moment prior assigns
+density zero to the null value itself, and correspondingly little to its
+immediate neighborhood, small \(|t|\) values constitute sharp
+evidence \emph{for} the null, and holding a fixed evidence target forces
+\(\alpha(n)\) to fall far faster with \(n\) than under JAB; the Illustrations
+section quantifies the gap.
+
+\section{The package}\label{the-package}
+
+\CRANpkg{alphaN} deliberately exposes a small surface. \texttt{alphaN()} turns a sample
+size and a target Bayes factor into a significance level, under any of the six
+calibrations of the previous section. \texttt{JAB()}, \texttt{JABt()}, and \texttt{JABp()} run the
+mapping in the other direction, converting an already-computed result (a
+fitted model object, a \(t\) or \(z\) statistic, or a \(p\)-value) into Jeffreys'
+approximate Bayes factor, and \texttt{klauerBF()} does the same for the effect-size
+and moment Bayes factors, from a \(t\) statistic or, for joint tests, an \(F\)
+statistic. \texttt{n\_effective()} computes the effective sample size for clustered
+data, \texttt{alphaN\_report()} writes a preregistration-ready settings report, and
+\texttt{alphaN\_plot()} and \texttt{JAB\_plot()} visualize the calibration. Functions
+validate their inputs on entry and fail with informative errors rather than
+letting misuse propagate silently, and the numeric workhorses are
+vectorized over \texttt{n} and \texttt{BF}, so a whole curve costs one call.
+
+\subsection{Planning: setting alpha before the data arrive}\label{planning-setting-alpha-before-the-data-arrive}
+
+The primary workflow is prospective. At design time, the researcher fixes the
+evidence a significant result should guarantee under the chosen prior (\texttt{BF}
+of 1, 3, or 10), picks the
+calibration method whose prior matches their setting, and reads off the alpha
+level to preregister and report. The \texttt{method} argument selects among the four
+prior fractions:
+
+\begin{verbatim}
+sapply(c("JAB", "min", "robust", "balanced"),
+       function(m) alphaN(n = 1000, BF = 3, method = m))
+\end{verbatim}
+
+\begin{verbatim}
+#>         JAB         min      robust    balanced 
+#> 0.002549145 0.003727867 0.017444404 0.024221004
+\end{verbatim}
+
+At \(n = 1{,}000\) and a target Bayes factor of 3, the four calibrations span an
+order of magnitude, from 0.0025
+under JAB to 0.024 under the
+balanced prior, reflecting how concentrated each prior is around the null.
+Vectorization over \texttt{n} makes the sample-size dependence directly visible:
+
+\begin{verbatim}
+alphaN(n = c(100, 1000, 10000), BF = 3)
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.0091035687 0.0025491452 0.0007314564
+\end{verbatim}
+
+The effect-size and moment calibrations additionally take the targeted effect
+size \texttt{de} (Cohen's \(d\) for single coefficients, Cohen's \(f\) for joint tests;
+the two scales coincide at \(q = 1\)), and optionally the prior degrees of freedom
+\texttt{nu} and scale \texttt{r}; the defaults resolve to the recommendations of \citet{klauerBayesFactorsHypothesis2025}
+(\(\nu = 3\) with \(r = \sqrt{(\nu-2)/\nu}\, d_e\) for \texttt{"ES"} and \(\nu = 5\) for
+\texttt{"moment"} at \(q = 1\); for joint tests, \(\nu = 5 + (q - 1)\) and
+\(r = \sqrt{(\nu-2)/(\nu q)}\, d_e\)):
+
+\begin{verbatim}
+alphaN(n = 1000, BF = 3, method = "ES", de = 0.5)
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.002189564
+\end{verbatim}
+
+\begin{verbatim}
+alphaN(n = 1000, BF = 3, method = "moment", de = 0.5)
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.0004913521
+\end{verbatim}
+
+Setting \texttt{nu\ =\ 1} and \texttt{de\ =\ 0} with an explicit scale recovers the alpha level
+calibrated to the JZS default Bayes factor of \citet{rouderBayesianTestsAccepting2009}:
+
+\begin{verbatim}
+alphaN(n = 1000, BF = 3, method = "ES", nu = 1, de = 0, r = 1)
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.001985106
+\end{verbatim}
+
+Once a calibration is chosen, \texttt{alphaN\_report()} records it: the function
+prints, and optionally writes to a file, a short Markdown report with every
+input, the resulting alpha, the decision rule, and the references to cite,
+ready to be attached to a preregistration protocol or a supplementary
+appendix. Because \(\alpha(n)\) depends on the realized sample size, a
+preregistration should record the rule (alpha recomputed at the analyzed \(n\)
+with the settings reported here), not only the number:
+
+\begin{verbatim}
+alphaN_report(n = 1000, BF = 3, method = "ES", de = 0.5)
+\end{verbatim}
+
+\begin{verbatim}
+#> # alphaN settings report
+#> 
+#> Generated on 2026-12-11 with alphaN 0.3.0.
+#> 
+#> ## Inputs
+#> 
+#> - Sample size (n): 1,000
+#> - Target Bayes factor: 3 (moderate evidence)
+#> - Calibration method: ES: effect-size Bayes factor of Klauer,
+#>   Meyer-Grant & Kellen (2025)
+#> - Targeted effect size (de): 0.5 (Cohen's d)
+#> - Prior degrees of freedom (nu): 3
+#> - Prior scale (r): 0.2887
+#> - Scope: conservative large-sample form; supply p for the calibration
+#>   that is exact for the normal linear model. Asymptotic for other
+#>   generalized linear models.
+#> 
+#> ## Result
+#> 
+#> - Calibrated alpha level: 0.00219
+#> - Decision rule: Reject H0 if the two-sided p-value of the coefficient
+#>   is at or below 0.00219.
+#> - Interpretation: a significant result then corresponds to a Bayes
+#>   factor of at least 3 in favor of the alternative under this prior.
+#> 
+#> ## Please cite
+#> 
+#> - Wulff, J. N., & Taylor, L. (2024). How and why alpha should depend on
+#>   sample size: A Bayesian-frequentist compromise for significance
+#>   testing. Strategic Organization, 22(3), 550-581.
+#>   doi:10.1177/14761270231214429
+#> - Klauer, K. C., Meyer-Grant, C. G., & Kellen, D. (2025). On Bayes
+#>   factors for hypothesis tests. Psychonomic Bulletin & Review, 32,
+#>   1070-1094. doi:10.3758/s13423-024-02612-2
+\end{verbatim}
+
+\subsection{Auditing: converting reported results into evidence}\label{auditing-converting-reported-results-into-evidence}
+
+The converse workflow is retrospective: how much evidence does a reported
+result actually carry? \texttt{JAB()} extracts the Wald statistic of a named
+coefficient and the sample size directly from a fitted \texttt{lm()} or \texttt{glm()}
+object; called without a coefficient name, it returns the Bayes factor of
+every coefficient except the intercept at once:
+
+\begin{verbatim}
+set.seed(1)
+n <- 200
+x  <- runif(n, -1, 1)
+z1 <- runif(n, -1, 1)
+y  <- 0.15 * x + rnorm(n, 0, 0.5)
+fit <- lm(y ~ x + z1)
+summary(fit)$coefficients["x", ]
+\end{verbatim}
+
+\begin{verbatim}
+#>   Estimate Std. Error    t value   Pr(>|t|) 
+#> 0.14945138 0.06688062 2.23459924 0.02656713
+\end{verbatim}
+
+\begin{verbatim}
+JAB(fit)
+\end{verbatim}
+
+\begin{verbatim}
+#>         x        z1 
+#> 0.8586089 0.1244432
+\end{verbatim}
+
+The coefficient on \texttt{x} is significant at the conventional level
+(\(p \approx 0.027\)), yet its Bayes
+factor is 0.86: the data, on this calibration, favor
+the \emph{null}. The calibration controls the evidence threshold per test:
+scanning the output of \texttt{JAB(fit)} for the most favorable Bayes factor is
+subject to the same selection effects as scanning \(p\)-values, so the usual
+multiplicity considerations apply on top of the calibration. For results
+without an accompanying model object, \texttt{JABt()}
+accepts the test statistic and \texttt{JABp()} the \(p\)-value as printed:
+
+\begin{verbatim}
+JABt(n = 200, t = 2.695)
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 2.670735
+\end{verbatim}
+
+\begin{verbatim}
+JABp(n = 1000, p = 0.049)
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.2195443
+\end{verbatim}
+
+The second line is Lindley's paradox in a single number: at \(n = 1{,}000\), a
+just-significant \(p = 0.049\) corresponds, under the unit-information prior,
+to a Bayes factor of about
+0.22, that is, roughly
+4.6-to-1 evidence \emph{for} the null hypothesis.
+Because the conversion runs through the Wald statistic, all three converters
+apply to any \texttt{glm()} family, and the \texttt{method} argument propagates the choice
+of prior fraction. Because JAB approximates a Bayes factor, its evidential
+reading, in the Bayesian sense, also remains valid under optional stopping \citep{austExtractingBayesianEvidence2026}, a useful
+property when auditing published results whose stopping rules are unknown
+(frequentist error guarantees under optional stopping are a separate
+matter, taken up with e-values in the Related work section).
+
+The same conversion exists for the effect-size and moment families:
+\texttt{klauerBF()} returns their Bayes factors for a reported \(t\) statistic (or,
+for joint tests, an \(F\) statistic) under the very prior that set the alpha
+level. For the coefficient of the model above, we pass \texttt{p\ =\ 2} for the two
+retained parameters, the intercept and the other regressor; the tested
+coefficient itself is not counted. The reduced sample size \(n - p = 198\)
+then hands the \(t\) form the model's residual degrees of freedom, 197, which
+is the exact regression form of the Statistical background section:
+
+\begin{verbatim}
+t_x <- summary(fit)$coefficients["x", 3]
+klauerBF(n = 200, t = t_x, p = 2, de = 0.5)
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.8322079
+\end{verbatim}
+
+\begin{verbatim}
+klauerBF(n = 200, t = t_x, method = "moment", p = 2, de = 0.5)
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.356001
+\end{verbatim}
+
+\subsection{Visualizing the calibration}\label{visualizing-the-calibration}
+
+\texttt{alphaN\_plot()} draws \(\alpha(n)\) at a chosen evidence target for any
+selection of the six calibration methods (Figure \ref{fig:alphaN-plot});
+\texttt{JAB\_plot()} shows, for a fixed sample size, how the Bayes factor maps to
+the \(p\)-value, marking the alpha levels that achieve targets of 1, 3, and 10
+(Figure \ref{fig:JAB-plot}).
+
+\begin{verbatim}
+alphaN_plot(BF = 3,
+            methods = c("JAB", "min", "robust", "balanced", "ES", "moment"))
+\end{verbatim}
+
+\begin{figure}
+\includegraphics[width=1\linewidth,alt={Line chart of alpha against sample size from 50 to 10,000 for the JAB, min, robust, and balanced prior fractions and the effect-size and moment calibrations, the latter two targeting a medium effect of 0.5. All six curves decrease with sample size; the balanced curve is highest and the moment curve falls fastest toward zero.}]{RJ-2026-068_files/figure-latex/alphaN-plot-1} \caption{Alpha as a function of sample size (50 to 10,000) for all six calibration methods, at a target Bayes factor of 3; the effect-size and moment calibrations target a medium effect of 0.5, the default. Every calibration lowers alpha as the sample grows, but at very different rates: the balanced curve stays highest and the moment curve falls fastest.}\label{fig:alphaN-plot}
+\end{figure}
+
+\begin{verbatim}
+JAB_plot(n = 1000, BF = 3)
+\end{verbatim}
+
+\begin{figure}
+\includegraphics[width=1\linewidth,alt={Line chart of the Bayes factor against the p-value at sample size 1,000, with a logarithmic y-axis from 1/10 to 10. Dotted vertical lines mark the alpha levels for Bayes factor targets 1, 3, and 10, and a triangle highlights the target of 3.}]{RJ-2026-068_files/figure-latex/JAB-plot-1} \caption{Jeffreys' approximate Bayes factor as a function of the p-value at a sample size of 1,000. Vertical lines mark the alpha levels that achieve Bayes factors of 1, 3, and 10; the triangle marks the requested target of 3. At this sample size only p-values below about 0.009 correspond to a Bayes factor above 1, so a p-value just under 0.05 is evidence for the null.}\label{fig:JAB-plot}
+\end{figure}
+
+\section{Implementation}\label{implementation}
+
+The prior-fraction calibrations reduce to a single closed-form expression
+(one \texttt{pchisq()} call) and are essentially instantaneous. All of the numerical interest
+lies in the effect-size and moment methods, implemented in the internal
+functions \texttt{klauer\_bf()} (the Bayes factor) and \texttt{klauer\_alpha()} (its
+inversion). Three choices make the quadrature robust for sample sizes from the
+single digits to the millions.
+
+\textbf{Integrate over the noncentrality, not the effect size.} Substituting
+\(w = \sqrt{n}\, d\) turns the Bayes factor into
+
+\begin{equation}
+B_{10}(t) \;=\; \int
+\frac{f_{\mathrm{nct}}(t \mid n-1,\ w)}{f_{\mathrm{nct}}(t \mid n-1,\ 0)}\;
+\pi\!\big(w/\sqrt{n}\big)\, \frac{\mathrm{d}w}{\sqrt{n}}.
+\label{eq:bfnoncentrality}
+\end{equation}
+
+As a function of the effect size \(d\), the density-ratio factor concentrates in
+a band whose width shrinks like \(1/\sqrt{n}\), and adaptive quadrature on that
+scale is fragile at large \(n\). As a function of \(w\), the same factor
+varies on an \(O(1)\) scale for \emph{every} \(n\), so fixed, conservative integration
+bounds \(\pm(|t| + 45)\) suffice: beyond them the ratio has decayed below the
+double-precision floor. \texttt{integrate()} then converges reliably with a single,
+fixed configuration.
+
+\textbf{Work with the log of the density ratio.} The ratio is evaluated as
+\(\exp\{\log f_{\mathrm{nct}}(t \mid n-1, w) - \log f_{\mathrm{nct}}(t \mid n-1, 0)\}\), which avoids
+overflow where the numerator and denominator are individually extreme. Deep in
+the tails, R's noncentral \(t\) density can cancel to \texttt{NaN} where the true ratio
+is effectively zero (the density saturates for noncentralities beyond about
+\(37.6\)); those values are clamped to \(-\infty\) on the log scale, that is, to a
+ratio of zero.
+
+\textbf{Respect the accuracy floor of the noncentral \(t\) density.} R computes
+\texttt{dt(x,\ df,\ ncp)} as a difference of two distribution-function evaluations,
+each accurate to an absolute error of roughly \(10^{-12}\) (see the accuracy
+notes in R's \texttt{TDist} documentation); around \(\mathrm{df} \approx
+10^{4}\) this leaves relative noise of order \(10^{-7}\) in the ratio. The
+integrator therefore requests \texttt{rel.tol\ =\ 1e-6} (asking for more precision
+makes \texttt{integrate()} chase noise), and beyond \(n - p = 5 \times 10^{4}\) the ratio
+is evaluated in its normal limit \(\exp(t w - w^{2}/2)\), which is accurate to a
+fraction of a percent there; a \texttt{tryCatch()} fallback routes any residual
+quadrature failure below the switch point to the same limit.
+
+The inversion itself is straightforward. \(B_{10}(t)\) increases in \(|t|\), so
+\texttt{klauer\_alpha()} first checks the degenerate case \(B_{10}(0) \ge
+\mathrm{BF}^{*}\) (every outcome meets the target; \(\alpha = 1\)) and otherwise
+solves \(\log B_{10}(t) = \log \mathrm{BF}^{*}\) with \texttt{uniroot()} on
+\(t \in (0, 12)\), extending the interval upward automatically if needed, and
+returns \(\alpha = 2\, \Pr(T_{M-1} \ge t_{\mathrm{crit}})\) at the reduced
+sample size \(M = n - p\). A single
+calibration costs a fraction of a second over most of the exact-\(t\) range,
+and the most at the \(5 \times 10^{4}\) switch point, where the
+quadrature works hardest (elapsed seconds):
+
+\begin{verbatim}
+system.time(alphaN(n = 10000, BF = 3, method = "moment"))[["elapsed"]]
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.014
+\end{verbatim}
+
+\begin{verbatim}
+system.time(alphaN(n = 50000, BF = 3, method = "moment"))[["elapsed"]]
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.388
+\end{verbatim}
+
+These timings were measured on a desktop workstation with an Intel Xeon
+W-2223 processor (3.6 GHz) and 32 GB of memory, running
+macOS 26.6.2 and R
+4.5.0. The quadrature runs
+on a single core, so absolute times depend mainly on single-core speed and
+will differ across machines; the ranking of the cases does not.
+Vectorized calls scale linearly, since every element solves its own root; for
+dense curves, \texttt{alphaN\_plot()} keeps plotting cheap by evaluating log-spaced
+anchors and interpolating with a spline. The implementation is validated against every Bayes factor printed in
+Table 7 of \citet{klauerBayesFactorsHypothesis2025}, as described in the Validation and testing section.
+
+\section{Illustrations}\label{illustrations}
+
+\subsection{How fast must alpha fall?}\label{how-fast-must-alpha-fall}
+
+Figure \ref{fig:alpha-curves} places one calibration from each family on one
+pair of log-log axes: JAB (closed form, evaluated exactly at every sample
+size) against the effect-size and moment calibrations targeting a medium
+effect. For the latter two, \texttt{alphaN\_plot()} evaluates 12 log-spaced
+anchor points and interpolates by a spline on the log-log scale, the same
+pattern the companion Shiny application uses, which keeps the figure
+inexpensive to draw.
+
+\begin{verbatim}
+alphaN_plot(BF = 3, methods = c("JAB", "ES", "moment"), log = "xy")
+\end{verbatim}
+
+\begin{figure}
+\includegraphics[width=1\linewidth,alt={Three decreasing curves of alpha against sample size from 50 to 10,000 on log-log axes. The JAB and effect-size curves fall roughly in parallel, with the effect-size curve slightly lower for large samples; the moment curve separates below both and falls much faster, reaching well under one in ten thousand at a sample size of ten thousand.}]{RJ-2026-068_files/figure-latex/alpha-curves-1} \caption{Alpha as a function of sample size (50 to 10,000) on log-log axes, calibrated to JAB and to the effect-size and moment Bayes factors targeting a medium effect of 0.5, all at a target Bayes factor of 3. The effect-size calibration tracks JAB closely, whereas the moment calibration falls much faster, to more than an order of magnitude below JAB at a sample size of 10,000.}\label{fig:alpha-curves}
+\end{figure}
+
+The effect-size calibration tracks JAB closely at these settings (mildly more
+liberal in small samples, mildly stricter in large ones), consistent with its
+prior, while centered on
+\(\pm d_e\), still spreading substantial mass over small effects. The moment
+calibration separates from both and keeps falling faster: at \(n = 10{,}000\)
+and a target Bayes factor of 3 it demands an alpha smaller than JAB's by a
+factor of roughly
+36.
+
+Table \ref{tab:money-table} puts the same divergence in numbers, at the
+alpha level where a significant result carries \emph{any} evidence for the
+alternative under the calibrating prior (the target \(\mathrm{BF}^{*} = 1\)
+that rules out Lindley's paradox).
+
+\begin{table}
+
+\caption{\label{tab:money-table}Alpha level at which a significant result corresponds to a
+  Bayes factor of at least 1 under the calibrating prior. Rows are
+  calibration methods; JAB is Jeffreys' approximate Bayes factor. The
+  effect-size (ES) and moment calibrations target a medium effect of 0.5 on
+  Cohen's d scale. At a sample size of 50 the levels are close to the
+  conventional 0.05; by 10,000 every calibration requires an alpha at least
+  20 times smaller.}
+\centering
+\begin{tabular}[t]{lrrr}
+\toprule
+Method & n =     50 & n =  1,000 & n = 10,000\\
+\midrule
+JAB & 0.048 & 0.0086 & 0.0024\\
+ES & 0.065 & 0.0072 & 0.0019\\
+moment & 0.044 & 0.0014 & 0.000058\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two features stand out. At \(n = 50\) the effect-size calibration is \emph{more
+liberal} than the conventional threshold: in a small sample, a \(p\)-value just
+below \(0.065\) still
+constitutes favorable evidence relative to a medium-effect alternative. And at
+\(n = 10{,}000\) the moment calibration demands an alpha smaller than JAB's by
+a factor of roughly
+42. By that
+sample size, a fixed \(\alpha = 0.05\) is larger than the level that guarantees
+\(\mathrm{BF} \ge 1\) by a factor of about
+21 under the most lenient
+calibration shown, and of roughly
+870 under the
+moment prior.
+
+\subsection{A worked example: one regression, six calibrations}\label{a-worked-example-one-regression-six-calibrations}
+
+The calibrations come apart most instructively on real data. The \texttt{Fertility}
+dataset, distributed with the \CRANpkg{AER} package \citep{kleiberAppliedEconometrics2008}, is an extract
+from the 1980 US Census covering 254,654 married women aged 21 to 35 with two
+or more children, one of the samples studied by \citet{angristChildrenTheirParents1998}.
+A descriptive regression of weeks worked in 1979 on family and demographic
+characteristics makes the point:
+
+\begin{verbatim}
+data("Fertility", package = "AER")
+fert_fit <- lm(work ~ morekids + age + afam + hispanic + other,
+               data = Fertility)
+round(summary(fert_fit)$coefficients["hispanicyes", ], 4)
+\end{verbatim}
+
+\begin{verbatim}
+#>   Estimate Std. Error    t value   Pr(>|t|) 
+#>     0.4661     0.1794     2.5986     0.0094
+\end{verbatim}
+
+The Hispanic indicator clears the conventional threshold comfortably: it is
+significant even at the 1\% level. Whether it constitutes \emph{evidence} is a
+different question, and Table \ref{tab:fertility-table} answers it under
+every calibration the package offers.
+
+\begin{table}
+
+\caption{\label{tab:fertility-table}Evidence for the Hispanic coefficient (t = 2.60, p = 0.0094; n = 254,654; Fertility data from the AER package) under all six calibrations. BF10 is the Bayes factor in favor of the alternative; the alpha columns are the levels calibrated to Bayes factor targets of 1 and 3; the yes/no columns record whether the observed p falls at or below each level. The effect-size and moment calibrations target a medium effect of 0.5. Four of the six calibrations read a coefficient that is significant at the 0.01 level as evidence for the null, and none finds moderate evidence for the alternative.}
+\centering
+\begin{tabular}[t]{lrrrrr}
+\toprule
+Method & BF10 & alpha at BF 1 & significant & alpha at BF 3 & moderate\\
+\midrule
+JAB & 0.058 & 0.00042 & no & 0.00013 & no\\
+min & 0.082 & 0.00061 & no & 0.00019 & no\\
+robust & 1.3 & 0.013 & yes & 0.0037 & no\\
+balanced & 1.7 & 0.017 & yes & 0.0051 & no\\
+ES & 0.046 & 0.00033 & no & 0.00010 & no\\
+\addlinespace
+moment & 0.000032 & 0.00000056 & no & 0.00000019 & no\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Four of the six calibrations turn this 1\%-significant coefficient into
+evidence \emph{for} the null; under the moment prior, overwhelmingly so, because
+the observed effect on the calibration's standardized scale,
+\(\hat d = t/\sqrt{n} \approx 0.005\) (the sample partial standardized
+coefficient of the Statistical background section), is
+exactly the kind of near-null value a nonlocal prior deems implausible from
+the outset. The two dissenters, \texttt{robust} and \texttt{balanced}, use prior fractions
+that shrink far more slowly with \(n\) (\(1/\sqrt{n}\), and approximately
+\(\sqrt{\pi/n}\) in large samples), so they price small effects less harshly
+and keep the result marginally on the alternative's side of even odds. The
+disagreement is informative rather than embarrassing: the calibrations
+encode different stances toward small effects, which a later subsection
+turns into a decision aid. On one thing, however, the six calibrations shown
+agree: at this
+sample size, \(p = 0.0094\) does not amount to moderate evidence. Even the most
+lenient calibration requires \(p \le 0.0051\) for a significant
+result to carry a Bayes factor of 3.
+
+That verdict is also not an artifact of the medium-effect convention. Table
+\ref{tab:fertility-de} repeats the effect-size and moment Bayes factors at
+small, medium, and large targets: even at \(d_e = 0.2\), the effect-size
+calibration reads the data as
+9-to-1 for the null and the
+moment calibration as roughly
+2,000-to-1.
+At this scale of \(n\), any prior that concentrates away from zero reads a tiny
+estimated effect as evidence for the null; when the targeted effect size is
+itself in doubt, the sensitivity exhibit, not any single cell, is the honest
+summary.
+
+\begin{table}
+
+\caption{\label{tab:fertility-de}Sensitivity of the Fertility verdict to the targeted effect
+  size: Bayes factors for the Hispanic coefficient under the effect-size and
+  moment calibrations at small, medium, and large targets. Every Bayes
+  factor is well below 1: the evidence favors the null whichever effect size
+  is targeted.}
+\centering
+\begin{tabular}[t]{rrr}
+\toprule
+Target effect & ES BF10 & moment BF10\\
+\midrule
+0.2 & 0.12 & 0.00050\\
+0.5 & 0.046 & 0.000032\\
+0.8 & 0.029 & 0.0000078\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{A logistic-regression example}\label{a-logistic-regression-example}
+
+The package's scope extends beyond linear models, and the prior-fraction
+calibrations apply to a fitted \texttt{glm()} exactly as to an \texttt{lm()}. The \texttt{HMDA}
+data, also distributed with \CRANpkg{AER}, record 2,380 mortgage
+applications in Boston; a logistic regression of denial on the applicant's
+finances, credit history, and the regional unemployment rate is a standard
+specification:
+
+\begin{verbatim}
+data("HMDA", package = "AER")
+hmda_fit <- glm(deny ~ pirat + hirat + lvrat + chist + mhist + phist +
+                  unemp + afam, family = binomial, data = HMDA)
+round(summary(hmda_fit)$coefficients["unemp", ], 4)
+\end{verbatim}
+
+\begin{verbatim}
+#>   Estimate Std. Error    z value   Pr(>|z|) 
+#>     0.0774     0.0317     2.4397     0.0147
+\end{verbatim}
+
+\begin{verbatim}
+sapply(c("JAB", "min", "robust", "balanced"),
+       function(m) JAB(hmda_fit, "unemp", method = m))
+\end{verbatim}
+
+\begin{verbatim}
+#>       JAB       min    robust  balanced 
+#> 0.4019752 0.5684788 2.8076533 3.7379281
+\end{verbatim}
+
+The unemployment coefficient is significant at the conventional level
+(\(p = 0.015\)), yet the
+four prior fractions genuinely disagree about what it means: JAB reads the
+data as 2.5-to-1 \emph{for} the null while the
+balanced fraction reads them as moderate evidence for the alternative, and
+the observed \(p\)-value falls below the balanced calibration's alpha for a
+Bayes factor target of 3
+(0.019) but far above
+JAB's (0.0016). At moderate sample sizes the
+choice of prior fraction is the decision that matters, the opposite face of
+the census-scale example, where the calibrations agreed on the headline
+verdict. The effect-size and moment calibrations can also be applied here in
+the asymptotic sense of the Statistical background section
+(\texttt{klauerBF()} gives
+0.33
+and
+0.021),
+with the caveat that the targeted effect size then lives on the Wald scale.
+
+\subsection{The power cost of a calibrated alpha}\label{the-power-cost-of-a-calibrated-alpha}
+
+A calibrated alpha is still a significance level, and at design time it
+should be paired with a power assessment for the regression-coefficient test
+of interest. The package makes the pairing mechanical: \texttt{alphaN\_power()}
+returns the power of the calibrated test against a standardized effect of
+size \(d\) (on the same \(t/\sqrt{n}\) scale used throughout; noncentral \(t\) for
+single coefficients, noncentral \(F\) for joint tests), and
+\texttt{alphaN\_power\_plot()} draws it across sample sizes, with every method
+evaluated at its own calibrated \(\alpha(n)\). Figure \ref{fig:power-curves}
+shows the result for a Bayes factor target of 3, for a small (\(d = 0.1\)) and
+a medium (\(d = 0.5\)) effect, with a fixed \(\alpha = 0.05\) as the dashed
+reference.
+
+\begin{verbatim}
+alphaN_power_plot(d = c(0.1, 0.5), BF = 3,
+                  methods = c("JAB", "min", "robust", "balanced",
+                              "ES", "moment"))
+\end{verbatim}
+
+\begin{figure}
+\includegraphics[width=1\linewidth,alt={Two panels of power against sample size on a logarithmic axis, for standardized effects 0.1 and 0.5. In the left panel the curves fan out over most of the range: the fixed 0.05 reference is highest, the balanced calibration runs closest to it, and the moment calibration is lowest, with the gaps closing only near a sample size of ten thousand. In the right panel all curves reach power near one by a sample size of one hundred and are indistinguishable thereafter.}]{RJ-2026-068_files/figure-latex/power-curves-1} \caption{Power of the two-sided test of a single regression coefficient, with each method evaluated at its own calibrated alpha for a Bayes factor target of 3 (the effect-size and moment calibrations target a medium effect of 0.5), as a function of sample size, for standardized effects of 0.1 (left) and 0.5 (right). The dashed gray curve is a fixed alpha of 0.05. Calibration costs power mainly for small effects: for the medium effect every curve is near one by a sample size of 100, whereas for the small effect the calibrated tests trail the fixed level until the sample reaches several thousand.}\label{fig:power-curves}
+\end{figure}
+
+The two panels split the story. For a medium effect (right panel), evidence
+calibration is essentially free: even the strictest calibration retains
+0.99
+power at \(n = 100\), and every curve is indistinguishable from the fixed
+threshold thereafter. For a small effect (left panel), the calibrations fan
+out and stay apart over most of the practical range: at \(n = 1{,}000\), power
+against \(d = 0.1\) is
+0.88
+at the fixed threshold,
+0.82
+under balanced,
+0.55
+under JAB, and
+0.37
+under moment, and the gaps close only toward \(n = 10{,}000\). The cost of
+evidence calibration is therefore a small-effect phenomenon: it is the price
+of insisting that small effects clear an evidence bar rather than a fixed
+threshold. The moment calibration's low power here is its prior speaking:
+under a medium-effect moment prior, effects near \(d = 0.1\) are a priori
+implausible, so the calibration does not spend alpha protecting power
+against them. A researcher for whom such effects matter should target them
+directly (a smaller \(d_e\)) or choose the balanced fraction, the one
+calibration that manages the error-rate trade-off explicitly.
+
+A calibrated alpha, in short, is best preregistered together with the power
+curve it implies, and the package makes that mechanical too:
+\texttt{alphaN\_report(power\_at\ =\ c(0.1,\ 0.5))} embeds these power numbers in the
+settings report of the planning workflow. Power against an effect stated on
+a model-specific scale, an odds ratio in a logit model, say, additionally
+depends on the design: the covariate's distribution, its correlation with
+the other covariates, and the baseline probability all enter the implied
+standardized effect. \texttt{alphaN\_power()} therefore stays on the standardized
+scale and leaves those translations to dedicated tools: the power
+calculators of the \CRANpkg{pwrss} package \citep{bulusPwrssStatisticalPower2023} accept the significance
+level as an argument, so
+\texttt{pwrss::power.z.logistic(...,\ alpha\ =\ alphaN(n,\ BF\ =\ 3))} pairs the
+evidence-calibrated threshold with a design-specific power analysis.
+
+\subsection{Choosing a calibration}\label{choosing-a-calibration}
+
+The methods differ in what they assume the researcher can say in advance.
+Table \ref{tab:guidance} condenses the guidance of \citet{wulffHowWhyAlpha2024} and \citet{klauerBayesFactorsHypothesis2025}
+into a decision aid. The \texttt{upper} argument of the
+balanced method and the targeted effect size \texttt{de} of the effect-size and
+moment methods declare the same thing: which effects the researcher deems
+realistic. The balanced method treats them as a uniform band whose error
+rates are then balanced; the Klauer priors concentrate on a focal size
+instead. A researcher
+who can only name a plausible range has an argument for \texttt{balanced}; one who
+can name the effect size they care about can make the sharper statement.
+
+As a concrete case, consider planning a linear regression at \(n = 2{,}000\)
+with a moderate-evidence target. A researcher who can point to a focal
+effect size, say \(d_e = 0.3\), states it through the effect-size
+calibration; one who can only bound the plausible range, say at \(0.6\),
+expresses exactly that through the balanced prior; and the JAB default
+stands in for maximal skepticism toward small effects:
+
+\begin{verbatim}
+alphaN(2000, BF = 3, method = "ES", de = 0.3)
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.002681478
+\end{verbatim}
+
+\begin{verbatim}
+alphaN(2000, BF = 3, method = "balanced", upper = 0.6)
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.0198469
+\end{verbatim}
+
+\begin{verbatim}
+alphaN(2000, BF = 3, method = "JAB")
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 0.001746897
+\end{verbatim}
+
+The three alphas differ by an order of magnitude, not because any of them is
+wrong, but because they encode different prior commitments about the effects
+worth detecting; \texttt{alphaN\_report()} documents whichever commitment is chosen,
+and Figure \ref{fig:power-curves} shows what it costs.
+
+\begin{table}
+\centering
+\caption{\label{tab:guidance}Decision aid for choosing among the six calibration methods,
+  condensing the guidance of Wulff and Taylor (2024) and Klauer et al.
+  (2025). The methods differ in what the researcher must be able to say in
+  advance, from nothing beyond a conservative default (JAB) to a named
+  effect size (ES and moment).}
+\centering
+\begin{tabular}[t]{l>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{5.6cm}}
+\toprule
+Method & Prior on the effect & Reach for it when\\
+\midrule
+JAB & Unit information, centered on the null & You want a conservative default against small effects\\
+min & Minimal training sample & Prior specification is a concern, as under quasi-maximum likelihood\\
+robust & Minimal training sample with a floor & Quasi-maximum likelihood with a modest sample\\
+balanced & Fraction chosen to align error rates & Type II errors are as costly as Type I errors\\
+ES & Bimodal $t$ mixture centered on the named effect & You can name the effect size you care about\\
+\addlinespace
+moment & Nonlocal prior with zero density at the null & Effects near zero are a priori implausible\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{The Shiny application}\label{the-shiny-application}
+
+The case for letting alpha depend on the sample size is not addressed only to
+R users; it concerns anyone who runs, reviews, or teaches significance
+tests. A companion Shiny application \citep{changShinyWebApplication2012} therefore exposes the calibration
+workflow in the browser; the live application is linked from the package
+website, \url{https://jespernwulff.github.io/alphaN/}, which we maintain as its
+stable landing page.
+(\CRANpkg{JustifyAlpha} ships a Shiny application for its own calibrations; this
+one plays the same role for the regression setting.)
+The app mirrors \texttt{alphaN()}: users choose the sample size, the evidence
+target, and any of the six calibration methods (selecting the effect-size or
+moment method reveals the corresponding prior inputs) and read off the
+calibrated alpha, formatted legibly even when the moment calibration pushes
+it to very small values. Bayes-factor outputs carry the verbal evidence
+labels of \citet{leeBayesianCognitiveModeling2013}, and a comparison plot shows
+alpha against the sample size for the chosen settings next to the alternative
+calibrations. The feature most consequential for practice is the
+downloadable settings report: a short Markdown document recording every input
+and the resulting alpha, for attachment to a preregistration
+protocol or a supplementary appendix so that an alpha calibrated before data
+collection leaves a citable trace. This is the browser counterpart of
+\texttt{alphaN\_report()} from the planning workflow above.
+
+\section{Validation and testing}\label{validation-and-testing}
+
+The package ships with 269 test assertions across 13 files, run under
+continuous integration on Linux, macOS, and Windows, under both the release
+and development versions of R; the released version additionally passes
+CRAN's own checks. Four layers of that suite back the claims in this
+article.
+
+\emph{Anchors from the source paper.} The effect-size and moment machinery
+reproduces 11 of the 12 Bayes factors printed in Table 7 of
+\citet{klauerBayesFactorsHypothesis2025} (one-sample tests at \(n = 80\) with
+\(t \in \{2.03, 2.24\}\) and \(d_e \in \{0.2, 0.5, 0.8\}\)) to within print
+rounding (absolute error below \(0.006\)); the twelfth is an instructive
+exception.\footnote{For the effect-size Bayes factor at \(t = 2.24\) and \(d_e = 0.5\),
+  Table 7 of \citet{klauerBayesFactorsHypothesis2025} prints 1.58, while the
+  implementation yields 1.568, which rounds to 1.57. The other 11 cells and
+  the JZS column match to print rounding at the same \(t\), and no value of \(t\)
+  within rounding distance of 2.24 reconciles all cells simultaneously, so the
+  printed 1.58 appears to be off by one in its final digit.} The JZS special
+case (\(\nu = 1\), \(d_e = 0\), \(r = 1\)) reproduces the default-Bayes-factor
+values of \citet{rouderBayesianTestsAccepting2009} printed in the same table (0.64
+and 0.98). The regression-case machinery behind the \texttt{q} and \texttt{p} arguments
+additionally reproduces the 18 effect-size and moment Bayes factors
+printed in Table 8 of \citet{klauerBayesFactorsHypothesis2025} (their regression
+application: three reduced models, joint tests of one and of two
+coefficients, at all three conventional effect sizes) to within the
+precision recoverable from the printed partial \(R^2\) values, and its
+\(q = 1\) case agrees with the independently validated \(t\) form to within
+\(10^{-10}\), the test tolerance.
+
+\emph{Cross-validation against independent implementations.} Where functionality
+overlaps with other packages, agreement is checked directly (the
+\CRANpkg{BayesFactor} and \CRANpkg{JustifyAlpha} comparisons also run as package
+tests when those packages are installed). The
+JZS special case matches \CRANpkg{BayesFactor}'s \texttt{ttest.tstat()} to a
+relative error below \(10^{-9}\): both yield
+0.9763 at \(t = 2.24\), \(n = 80\).
+Given the JZS prior with \CRANpkg{BayesFactor}'s default scale \(r = \sqrt{2}/2\),
+\CRANpkg{alphaN} reproduces the alpha level of \CRANpkg{JustifyAlpha}'s
+\texttt{ttestEvidence()} at \(n = 100\) and a target of 3 (\CRANpkg{alphaN}:
+0.0094223; \CRANpkg{JustifyAlpha}: 0.0094224); the
+JAB default differs (0.009104) precisely because the
+unit-information prior is not the JZS prior. \CRANpkg{bain}
+\citep{guBainProgramBayesian2019, hoijtinkTutorialTestingHypotheses2019a}, which computes approximated adjusted fractional
+Bayes factors directly, agrees exactly with the prior-fraction family: for
+a single equality constraint its default fraction is \(b = 1/n\) with the
+prior centered on the null, so its Bayes factor in favor of
+\(H_0\colon \beta_x = 0\) in the auditing example equals the reciprocal of
+JAB, 1.1647, and its option
+\texttt{fraction\ =\ 2} reproduces the reciprocal of the \texttt{min} Bayes factor,
+0.8235. Both agree to within a
+relative error of \(10^{-10}\), which the code behind this paragraph asserts. \CRANpkg{BFpack}'s exploratory
+test of the same coefficient, which uses the
+approximated adjusted fractional family under different default fraction and
+centering conventions, reaches the same qualitative verdict as JAB (Bayes
+factor 0.66 against 0.86, both favoring the
+null).
+
+\emph{Properties of the inversion.} Round-trip tests confirm that the alpha
+returned for a target \(\mathrm{BF}^{*}\) maps back to that Bayes factor at
+the implied critical statistic, on both sides of the normal-limit switch
+and for the joint-\(F\) form; that vectorized and element-wise
+calls agree; that alpha decreases in both \(n\) and \(\mathrm{BF}^{*}\) over
+grids that cross the switch, including joint tests and small residual
+degrees of freedom; and that the
+moment alpha falls more than an order of magnitude below JAB's by
+\(n = 10{,}000\). The error paths are tested
+too, including the consistency bound on \(n\) and the guards on \(d_e\), \(\nu\),
+and \(r\).
+
+\emph{Adversarial checks on the quadrature.} Because round trips reuse the Bayes
+factor engine they validate, the suite also confronts the quadrature with
+an independent oracle: the same priors integrated on the original effect
+scale over an infinite range with a plain (non-log) density ratio, sharing
+none of the implementation's substitution, windowing, or clamping choices.
+Oracle and implementation agree to \(10^{-4}\) relative error across
+\(t\)-form and \(F\)-form configurations spanning both prior families,
+\(p > 0\), and joint tests. The normal-limit switch is measured directly by
+evaluating both branches at the same effective sample size
+\(n - p = 5 \times 10^{4}\); they differ by less than half a percent, the
+``fraction of a percent'' the Implementation section claims.
+
+\emph{The application.} The Shiny app carries its own test suite of 40 regression
+assertions driven through \texttt{shiny::testServer()}, covering the calibration
+outputs, the evidence labels, and the settings report.
+
+\section{Related work}\label{related-work}
+
+Several CRAN packages quantify Bayesian evidence once the data are in;
+Table \ref{tab:related} sets them beside \CRANpkg{alphaN}.
+\CRANpkg{BayesFactor} \citep{moreyBayesFactorComputationBayes2012} computes default Bayes factors from raw
+data for common designs, and \CRANpkg{bayestestR} \citep{makowskiBayestestRDescribingEffects2019}
+offers Bayes-factor utilities and descriptive summaries of posterior
+effects. Closest to \CRANpkg{alphaN} on the evidence side are \CRANpkg{bain}
+\citep{guBainProgramBayesian2019, hoijtinkTutorialTestingHypotheses2019a} and the broader \CRANpkg{BFpack}
+\citep{mulderBFpackFlexibleBayes2021}, which compute approximated adjusted
+fractional Bayes factors, the family that \CRANpkg{alphaN} inverts, for
+hypotheses that place equality, order, or about-equality constraints on
+model parameters. Because \CRANpkg{bain} needs only the estimates and their
+covariance matrix, it applies to any model with approximately normal
+estimates, structural equation models included. For a single coefficient
+tested against zero, its default prior fraction is the unit-information
+fraction behind JAB, and its Bayes factor equals the reciprocal of JAB to
+machine precision (Validation and testing section); the JAB and \texttt{min}
+calibrations are therefore exactly the significance levels at which a
+significant coefficient test carries a target Bayes factor as \CRANpkg{bain}
+computes it. The division of labor is clean. \CRANpkg{bain} and \CRANpkg{BFpack}
+evaluate richer hypotheses after the analysis, comparing several
+order-constrained hypotheses at once through posterior model probabilities,
+which no single significance level can express. None of these four packages
+sets a significance level: \CRANpkg{alphaN} turns the single-coefficient case into a
+design parameter fixed before the analysis, reports the power that level
+implies, and supplies the effect-size and moment calibrations, which lie
+outside the fractional family altogether.
+
+\begin{table}
+\centering
+\caption{\label{tab:related}R packages related to alphaN. Only alphaN and JustifyAlpha
+  return a significance level; the others quantify evidence after the
+  analysis or, in the case of safestats, test at a significance level the
+  user supplies.}
+\centering
+\fontsize{9}{11}\selectfont
+\begin{tabular}[t]{>{\raggedright\arraybackslash}p{1.9cm}>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}p{4.0cm}}
+\toprule
+Package & Main output & Input & Scope\\
+\midrule
+alphaN & Alpha for a target Bayes factor; Bayes factors from reported results & Sample size; fitted model, test statistic, or p-value & Coefficient tests in GLMs; exact effect-size and moment forms for single and joint tests in the normal linear model\\
+JustifyAlpha & Alpha from balanced or minimized error rates, or for a target Bayes factor & Sample size and design & t tests and ANOVA\\
+bain & Approximated adjusted fractional Bayes factors & Estimates and their covariance matrix, or a fitted model & Equality, order, and about-equality constraints in any model with approximately normal estimates, including SEM\\
+BFpack & Default Bayes factors and posterior probabilities of hypotheses & Fitted model object & Linear and generalized linear models, correlations, variances, and more\\
+BayesFactor & Default Bayes factors & Raw data & t tests, ANOVA, linear regression, contingency tables, correlations\\
+\addlinespace
+bayestestR & Bayes factors and posterior summaries & Fitted model or posterior draws & Models from the major Bayesian modeling packages\\
+safestats & E-values and anytime-valid tests at a chosen alpha & Raw data; design targets & t tests and tests of two proportions\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The closest relative is \CRANpkg{JustifyAlpha}
+\citep{maierJustifyYourAlpha2022}, the direct predecessor of this package. It
+implements two ways to justify an alpha level: minimizing (or balancing) a
+weighted combination of Type I and Type II error rates, in the tradition of
+optimal-alpha proposals \citep{mudgeSettingOptimalAlpha2012}, and the same
+evidence calibration that \CRANpkg{alphaN} builds on, namely choosing alpha so
+that a significant result corresponds to a target Bayes factor, with alpha
+decreasing in the sample size as a consequence. For the evidence route,
+\CRANpkg{JustifyAlpha} covers simple \(t\) tests and ANOVA. \CRANpkg{alphaN} extends
+that route, following \citet{wulffHowWhyAlpha2024}, to tests of single coefficients
+in all standard generalized linear models, adds the menu of prior fractions
+of the Statistical background section and the effect-size and moment
+calibrations of \citet{klauerBayesFactorsHypothesis2025}, and supplies the
+converters in the reverse direction, from fitted models, test statistics,
+and \(p\)-values to Bayes factors. The adaptive-alpha proposal of \citet{perezChangingStatisticalSignificance2014},
+which also lowers the significance level as information accumulates, is the
+most direct methodological ancestor of this line of work.
+
+\emph{Calibrating Bayes factors versus calibrating to them.} An older proposal
+runs the calibration the other way. \citet{hoijtinkWhyBayesianPsychologists2016} suggested choosing the
+scale of the prior under \(H_1\) so that the Bayes factor equals 1 exactly at
+the critical value of a significance test with prescribed error rates.
+\citet{moreyCalibratedBayesFactors2016a} showed that such calibrated Bayes factors should not be used: the
+procedure amounts to the significance test it starts from, and because the
+prior scale must then change with \(n\) (shrinking toward zero under a fixed
+error rate, growing without bound under a fixed alternative), the resulting
+Bayes factor loses its evidential meaning. Under a fixed error rate, for
+instance, data exactly at the null no longer yield growing evidence for the
+null as \(n\) increases. \CRANpkg{alphaN} calibrates in the opposite direction:
+the prior is fixed by a stated stance (a fraction of the information, or a
+targeted effect size \(d_e\)) and never by an error rate, the Bayes-factor
+target is fixed by the researcher, and the significance level is what
+gives. The Bayes factor that defines the rejection region is therefore an
+ordinary Bayes factor under its stated prior, and it keeps the properties
+Morey et al.~require. At \(t = 0\) the evidence for the null grows without
+bound in \(n\) under all six calibrations (under JAB, \(\mathrm{BF}_{01} =
+\sqrt{n}\), so 100 at \(n = 10{,}000\)), and any fixed
+nonzero effect eventually yields unbounded evidence against the null,
+including effects smaller than the one targeted. Their first observation
+does apply, by design: a calibrated test \emph{is} a significance test, one whose
+rejection region coincides with \(\mathrm{BF}_{10} \ge \mathrm{BF}^{*}\). The
+\texttt{robust} and \texttt{balanced} fractions come closest to the criticized practice.
+Their fractions shrink more slowly than \(1/n\), so their priors concentrate
+around the null as \(n\) grows (the prior scale on the standardized effect
+falls like \(n^{-1/4}\)), and \texttt{balanced} is chosen with error rates in view
+\citep{guErrorProbabilitiesDefault2016}. The concentration is slow enough that
+their Bayes factors stay consistent, but their evidence for the null at
+\(t = 0\) accumulates only as \(n^{1/4}\)
+(10 under \texttt{robust} at
+\(n = 10{,}000\)), one more reason to report the prior stance together with
+the alpha level.
+
+\emph{E-values and a data-driven alpha.} \citet{grunwaldNeymanPearsonEvalues2024} resolves the same tension
+between a fixed alpha and the strength of the evidence differently: report
+an e-value \(S\), a nonnegative statistic whose expectation under the null is
+at most 1, and treat \(1/S\) as a data-driven significance level, which keeps
+a Type I risk guarantee even when the decision problem is posed after the
+data are seen. The two ideas meet in the Bayes factor. The effect-size and
+moment Bayes factors of \CRANpkg{alphaN} are e-values in the normal linear model
+(with the retained parameters supplied through \texttt{p}): each is a likelihood
+ratio for the \(t\) (or \(F\)) statistic, whose null distribution does not
+depend on the nuisance parameters, so its expectation under the null is
+exactly 1 for every \(n\). By Markov's inequality, the test that rejects when
+\(B_{10} \ge \mathrm{BF}^{*}\) then has a Type I error rate of at most
+\(1/\mathrm{BF}^{*}\) at any sample size \citep{grunwaldSafeTesting2024}. The calibrated
+\(\alpha(n)\) is the exact Type I error rate of that same test at a fixed,
+preregistered \(n\), and it is far smaller: under the effect-size calibration
+at \(n = 1{,}000\) and \(\mathrm{BF}^{*} = 3\), it is
+0.0022 against the bound of \(1/3\). The
+approaches thus trade off differently. \CRANpkg{alphaN} fixes alpha before the
+data within the Neyman--Pearson frame and sharpens the guarantee for a fixed
+design, whereas e-values buy robustness to post hoc decision problems and,
+in their sequential form, to optional stopping, at the price of
+conservativeness. The prior-fraction family sits outside the e-value frame:
+under the null, the expectation of its large-sample form
+\(\sqrt{b}\, \exp(z^{2}/2)\) is infinite (the conjugate form with the
+\((1 + b)\) factors of the Statistical background section is an e-value; the
+approximation drops exactly what makes it one), so its guarantee is the
+fixed-\(n\) error rate that \CRANpkg{alphaN} computes. Tests based on e-values,
+including anytime-valid \(t\) tests, are implemented in \CRANpkg{safestats}
+\citep{lySafestatsSafeAnytimeValid2022}. \citet{grunwaldNeymanPearsonEvalues2024} also notes that, outside randomized designs,
+efficient e-values for coefficients in nonlinear regression models such as
+GLMs are not yet generally available, which is the territory where the
+Wald-based calibrations of \CRANpkg{alphaN} apply.
+
+Power analysis is the complementary design tradition: \CRANpkg{pwr}
+\citep{champelyPwrBasicFunctions2006} and \CRANpkg{Superpower} \citep{lakensSimulationBasedPowerAnalysis2021} hold alpha fixed and solve for
+the sample size that delivers a desired power. \CRANpkg{alphaN} addresses the
+dual situation, common in research on secondary data, where the sample
+size is fixed by the data at hand and it is alpha that should adapt. The
+broader literature connecting \(p\)-values and Bayes factors is reviewed by
+\citet{heldPValuesBayesFactors2018} and, for JAB specifically, revisited in depth by
+\citet{austExtractingBayesianEvidence2026}, who validate the approximation against hundreds of published
+results and derive effective sample sizes for a range of designs.
+
+\section{Summary and future work}\label{summary-and-future-work}
+
+\CRANpkg{alphaN} makes ``how much evidence should significance guarantee?'' an
+answerable design question: choose a target Bayes factor and a prior stance,
+and the package returns the alpha level at which a significant
+regression-coefficient test carries at least that much evidence, as measured
+by the calibrating Bayes factor. The
+prior-fraction family inverts in closed form; the effect-size and moment
+calibrations of \citet{klauerBayesFactorsHypothesis2025} invert through a
+numerically hardened one-dimensional quadrature, validated cell by cell
+against the source paper and cross-checked against independent
+implementations. Around the calibration, the package converts
+reported results (fitted models, test statistics, \(p\)-values) into Jeffreys'
+approximate Bayes factors, and a companion Shiny application extends the
+workflow, including a preregistration-ready settings report, to non-R users.
+
+The package does not turn the \(p\)-value into a measure of evidence. It
+serves researchers whose field, journal, or regulator expects a
+significance test, by making the verdict of that test agree with a stated
+evidence standard. Researchers free to report Bayes factors directly lose
+nothing by doing so, and the package's converters return exactly those
+Bayes factors.
+
+The main remaining extension is to ANOVA designs with within-participant
+factors, which require the fixed-dimensional regression coding discussed by
+\citet{klauerBayesFactorsHypothesis2025} before the \(F\)-form calibration applies;
+the companion Shiny application will also expose the joint-test machinery in
+a future update.
+
+\CRANpkg{alphaN} 0.3.0, the version this article describes, is available from
+CRAN. Development takes place at
+\url{https://github.com/jespernwulff/alphaN}, with documentation at
+\url{https://jespernwulff.github.io/alphaN/}.
+
+\bibliography{alphaN.bib}
+
+\address{%
+Jesper N. Wulff\\
+Aarhus University\\%
+Department of Economics and Business Economics\\ Aarhus, Denmark\\
+%
+\url{https://pure.au.dk/portal/en/persons/jwulff\%40econ.au.dk}\\%
+\textit{ORCiD: \href{https://orcid.org/0000-0002-7976-0939}{0000-0002-7976-0939}}\\%
+\href{mailto:jwulff@econ.au.dk}{\nolinkurl{jwulff@econ.au.dk}}%
+}
+
+\address{%
+Luke Taylor\\
+Aarhus University\\%
+Department of Economics and Business Economics\\ Aarhus, Denmark\\
+%
+%
+\textit{ORCiD: \href{https://orcid.org/0000-0002-2232-0158}{0000-0002-2232-0158}}\\%
+\href{mailto:lntaylor@econ.au.dk}{\nolinkurl{lntaylor@econ.au.dk}}%
+}
