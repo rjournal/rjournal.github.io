@@ -1,0 +1,695 @@
+---
+title: 'twoCoprimary: Sample Size and Power Calculation for Two Co-Primary Endpoints
+  in Clinical Trials'
+date: '2026-12-31'
+abstract: |
+  Clinical trials in several therapeutic areas require two co-primary endpoints, where statistically significant treatment effects must be demonstrated on both of two endpoints simultaneously for trial success. Under this framework, appropriately accounting for the correlation between endpoints during sample size planning can meaningfully reduce the required sample size. We introduce twoCoprimary, an R package that provides a unified implementation of power and sample size calculation methods for clinical trials with two co-primary endpoints. The package covers five endpoint type combinations: two continuous endpoints, two binary endpoints using asymptotic methods, two binary endpoints using exact inference, mixed continuous and binary endpoints, and mixed count and continuous endpoints. All methods implement the intersection-union test framework and properly account for inter-endpoint correlation. A centralized sequential search algorithm is shared across all endpoint types, and results are validated against published numerical tables.
+draft: no
+author:
+- name: Gosuke Homma
+  affiliation: Astellas Pharma Inc.
+  address:
+  - Quantitative Sciences & Evidence Generation
+  - 2-5-1, Nihonbashi-Honcho, Chuo-Ku, Tokyo, Japan.
+  url: https://www.astellas.com/en/
+  orcid: 0000-0002-6854-5627
+  email: gosuke.homma@astellas.com
+header-includes: \let\pandocbounded\relax
+type: package
+output:
+  rjtools::rjournal_article:
+    self_contained: yes
+    toc: no
+bibliography: RJreferences.bib
+date_received: '2026-03-31'
+volume: 18
+issue: 4
+slug: RJ-2026-065
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+library(kableExtra)
+# Helper: auto-detect output format for kable
+kable_out <- function(x, ...) {
+  fmt <- if (knitr::is_latex_output()) "latex" else "html"
+  knitr::kable(x, format = fmt, row.names = FALSE, booktabs = TRUE,
+               escape = FALSE, ...)
+}
+# Alt text for the HTML figures only; the PDF figures keep the pandoc layout
+alt_html <- function(x) if (knitr::is_html_output()) x else NULL
+```
+
+# Introduction
+
+In clinical trials, a single primary endpoint has traditionally been selected to provide the most clinically relevant basis for trial design, analysis, and decision-making [@ICH_E9_1998]. However, because the effects of a new intervention are often multidimensional, a single endpoint may not capture a comprehensive picture of its clinical benefit. When multiple primary endpoints are employed, two fundamentally different frameworks are used [@FDA_2022; @CHMP_2017]. In the first, the trial succeeds if a significant effect is demonstrated on at least one endpoint (multiple primary endpoints), requiring a Type I error adjustment such as a Bonferroni correction [e.g., @Dmitrienko_2010]. In the second, the trial succeeds only if significant effects are demonstrated on all endpoints simultaneously; such endpoints are called co-primary endpoints [@Offen_2007; @Hamasaki_2018]. Under this framework, no Type I error adjustment is required because the intersection-union test (IUT) automatically controls the familywise Type I error rate at the prespecified significance level $\alpha$.
+
+For clinical trials requiring co-primary endpoints, although there exist a few therapeutic areas requiring three or four co-primary endpoints, most therapeutic areas require two co-primary endpoints. For instance, regulatory guidelines for Alzheimer's disease (AD) describe two co-primary continuous endpoints [@FDA_AD]; for migraine, two co-primary binary endpoints [@FDA_migraine]; and for asthma and chronic obstructive pulmonary disease (COPD), a count endpoint (exacerbation rate) and a continuous endpoint ($\mathrm{FEV}_1$) as co-primary [@EMA_COPD; @EMA_asthma]. A key statistical consideration is the computation of overall power, defined as the probability of rejecting both null hypotheses simultaneously. Because both endpoints are measured on the same patient, they are typically correlated, and accounting for this correlation can meaningfully reduce the required sample size.
+
+Sample size methods have been developed for five endpoint type combinations: two continuous endpoints under a multivariate normal framework [@Sozu_2011], two binary endpoints using asymptotic normal approximations [@Sozu_2010], mixed continuous and binary endpoints via a latent variable approach [@Sozu_2012], two binary endpoints by exact methods based on the bivariate binomial distribution [@Homma_2025], and mixed overdispersed count and continuous endpoints motivated by COPD trials [@Homma_2024]. No unified R implementation covering all five has been available on CRAN; the two existing packages, \CRANpkg{MKpower} [@MKpower] and \CRANpkg{powertools} [@powertools], address the continuous case only. This gap motivated the development of \CRANpkg{twoCoprimary} [@twoCoprimary].
+
+The \CRANpkg{twoCoprimary} package provides a unified implementation covering all five combinations listed above. The remainder of this article describes the statistical framework (Section 2), package design (Section 3), usage examples (Section 4), validation (Section 5), and conclusions (Section 6).
+
+# Statistical framework
+
+## General setup
+
+We consider a two-arm parallel-group superiority trial comparing a treatment group (group 1) with a control group (group 2). Let $n_{1}$ and $n_{2}$ denote the sample sizes in the two groups, with allocation ratio $r = n_{1}/n_{2}$ and total sample size $N = n_{1} + n_{2}$. For each patient $i$ in group $j$ ($j = 1$: treatment, $j = 2$: control), two outcomes $(X_{i,j,1}, X_{i,j,2})$ are observed simultaneously.
+
+Two co-primary endpoints require that statistically significant treatment effects be demonstrated on both endpoints for the trial to be declared successful, so the hypothesis structure is $\mathrm{H}_{0} = \mathrm{H}_{01} \cup \mathrm{H}_{02}$ against $\mathrm{H}_{1} = \mathrm{H}_{11} \cap \mathrm{H}_{12}$, where $\mathrm{H}_{0k}$ and $\mathrm{H}_{1k}$ denote the null and alternative hypotheses for endpoint $k$ and $\delta_{k}$ denotes the treatment effect parameter for endpoint $k$.
+
+The decision rule that follows from this structure is the intersection-union test (IUT): reject $\mathrm{H}_{0}$ if and only if each individual null hypothesis is rejected at level $\alpha$,
+\begin{equation}
+\text{Reject } \mathrm{H}_{0} \iff Z_{1} > z_{1-\alpha} \;\text{ and }\; Z_{2} > z_{1-\alpha},
+(\#eq:iut)
+\end{equation}
+where $Z_{k}$ is the test statistic for endpoint $k$ and $z_{1-\alpha}$ is the $(1-\alpha)$-quantile of the standard normal distribution. No multiplicity adjustment is required, because for at least one $k$
+\begin{equation}
+\Pr\!\left(Z_{1} > z_{1-\alpha} \cap Z_{2} > z_{1-\alpha} \mid \mathrm{H}_{0}\right)
+\leq \Pr\!\left(Z_{k} > z_{1-\alpha} \mid \mathrm{H}_{0k}\right) = \alpha
+(\#eq:fwer)
+\end{equation}
+holds, so the IUT controls the familywise Type I error rate at level $\alpha$ [@Hamasaki_2018].
+
+Under $\mathrm{H}_{1}$, when $(Z_{1}, Z_{2})$ follow a bivariate normal distribution with non-centrality parameters $(\omega_{1}, \omega_{2})$ and correlation $\gamma$, the overall power is
+\begin{equation}
+1 - \beta
+= \Pr\!\left(Z_{1} > z_{1-\alpha},\; Z_{2} > z_{1-\alpha} \mid \mathrm{H}_{1}\right)
+= \Phi_{2}\!\left(-z_{1-\alpha} + \omega_{1},\; -z_{1-\alpha} + \omega_{2} \;\Big|\; \gamma\right),
+(\#eq:power)
+\end{equation}
+where $\Phi_{2}(\cdot, \cdot \mid \gamma)$ is the standard bivariate normal cumulative distribution function with correlation $\gamma$. For positive non-centrality parameters this expression is increasing in $\gamma$, so accounting for a positive inter-endpoint correlation during planning reduces the required sample size relative to a calculation that assumes independence.
+
+Two correlations must be kept apart. The patient-level correlation $\rho$ describes the association between the raw outcomes measured on the same patient and is the quantity the user supplies. The test-statistic-level correlation $\gamma$ is what enters the power formula above. The two coincide only for two continuous endpoints under a common correlation assumption across groups, where $\gamma = \rho$ [@Sozu_2011]. For the remaining four combinations $\gamma$ is a function of $\rho$ and of the marginal parameters, and the package carries out the mapping internally.
+
+## Endpoint type combinations
+
+The five combinations share the IUT structure and the power formula above, and differ in the marginal models, the available tests, and the mapping from $\rho$ to $\gamma$. The explicit forms of $\omega_{k}$ and $\gamma$, the individual test statistics, and the derivations are given in the corresponding vignette, which can be opened with `vignette(name, package = "twoCoprimary")`.
+
+- Two continuous endpoints [@Sozu_2011]: $X_{i,j,k} \sim \mathrm{N}(\mu_{j,k}, \sigma_{k}^{2})$ with standardized effect size $\delta_{k}^{\ast} = (\mu_{1,k} - \mu_{2,k})/\sigma_{k}$, tested by the two-sample $z$-test when variances are known and by the $t$-test otherwise, in which case the non-centrality correction is obtained by Monte Carlo integration. Vignette `two-continuous-endpoints`.
+- Two binary endpoints, asymptotic methods [@Sozu_2010]: response probabilities $p_{j,k}$ with within-patient correlation $\rho_{j}$ in group $j$, tested by the asymptotic normal test (AN), the same test with continuity correction (ANc), the arcsine transformation (AS), or the arcsine transformation with continuity correction (ASc). @Sozu_2010 also proposed a Fisher's exact method, but obtained its power by Monte Carlo integration; since @Homma_2025 give an exact calculation, the package places Fisher's exact test in the exact group instead. Vignette `two-binary-endpoints-approx`.
+- Two binary endpoints, exact methods [@Homma_2025]: when sample sizes are small to moderate or response probabilities are extreme, asymptotic approximations may fail to maintain the nominal Type I error rate. The numbers of responders $(Y_{j,1}, Y_{j,2})$ in group $j$ are modeled by a bivariate binomial distribution and the power is obtained by enumerating the rejection region, so the bivariate normal formula above is not used. Five procedures are supported: the $\chi^{2}$ test, Fisher's exact test, the Fisher mid-$p$ test, the $Z$-pooled exact unconditional test, and Boschloo's exact unconditional test. Vignette `two-binary-endpoints-exact`.
+- Mixed continuous and binary endpoints [@Sozu_2012]: the binary outcome is the dichotomization of a latent normal variable at a group-specific threshold, and the dependence between the two endpoints is the biserial correlation between the observed continuous outcome and that latent variable. The binary endpoint is tested by one of the same four asymptotic methods or by Fisher's exact test, for which the overall power is obtained by Monte Carlo integration over the latent variables. Vignette `mixed-continuous-binary`.
+- Mixed count and continuous endpoints [@Homma_2024]: the count outcome follows a negative binomial distribution with event rate $r_{j}$ over a common follow-up time $t$ and common dispersion parameter $\nu > 0$, and is tested by the Wald test on the log rate ratio; the continuous outcome follows a normal distribution and is tested by the $z$-test. The mapping from $\rho_{j}$ to $\gamma$ is established through a copula representation of the joint distribution. Vignette `mixed-count-continuous`.
+
+Two conventions require attention because they differ from some of the published formulas. First, the allocation ratio is defined throughout the package as $r = n_{1}/n_{2}$, the treatment-to-control ratio, whereas @Sozu_2012 state their formulas in terms of $\kappa = n_{2}/n_{1}$; the package converts internally with $\kappa = 1/r$. For a balanced design the distinction is immaterial, but it reverses the meaning of an unbalanced allocation such as 2:1. Second, in COPD and asthma trials, treatment benefit is indicated by a lower exacerbation rate and by a smaller decline in lung function, so for the mixed count and continuous combination the package adopts the convention of @Homma_2024, in which negative values of both the log rate ratio and the mean difference indicate benefit. For all other combinations, larger values of $Z_{k}$ indicate greater evidence against $\mathrm{H}_{0k}$, and the test statistics and rejection rules are defined internally so that this convention holds.
+
+## Sample size determination
+
+For all five combinations, sample size determination follows a common sequential search. Given a target power $1 - \beta$, a significance level $\alpha$, and an allocation ratio $r$, the smallest integer $n_{2}$ satisfying
+\begin{equation}
+\Phi_{2}\!\left(-z_{1-\alpha} + \omega_{1}(n_{2}),\; -z_{1-\alpha} + \omega_{2}(n_{2}) \;\Big|\; \gamma(n_{2})\right) \geq 1 - \beta
+(\#eq:search)
+\end{equation}
+is found by evaluating the power function over candidate values of $n_{2}$, with $n_{1} = \lceil r\, n_{2} \rceil$ and $N = n_{1} + n_{2}$. Because the ceiling operation means the realized allocation ratio may differ slightly from the target $r$, users can verify the achieved power at the returned $(n_{1}, n_{2})$ with the corresponding `power2*()` function. For the exact binary method the power function is not smooth in $n_{2}$, so each candidate is evaluated by full enumeration of the rejection region; the computational consequences are described in the next section.
+
+# Package design and implementation
+
+## Overall structure and naming conventions
+
+The package is organized around three layers of functions: the dedicated sample size functions `ss2*()`, the dedicated power functions `power2*()`, and the unified interface functions `twoCoprimary2*()`, together with utilities for correlation bound checking, rejection region enumeration and design comparison. The sample size and power functions return objects of class `"twoCoprimary"`, a subclass of `data.frame`; `design_table()` returns a `"twoCoprimary_table"`, and the remaining utilities return plain vectors and matrices. The package depends on four non-base packages: \CRANpkg{mvtnorm} [@mvtnorm] for Monte Carlo simulation, \CRANpkg{pbivnorm} [@pbivnorm] for the bivariate normal CDF, \CRANpkg{fpCompare} [@fpCompare] for floating-point safe comparisons, and \CRANpkg{Rcpp} [@Rcpp] for the compiled bivariate binomial kernel.
+
+Function names combine a verb prefix, one of `ss2`, `power2`, `twoCoprimary2`, `ss1` and `corrbound2`, with an endpoint type suffix, one of `Continuous`, `BinaryApprox`, `BinaryExact`, `MixedContinuousBinary` and `MixedCountContinuous`. The five endpoint types therefore appear as five parallel groups of three functions each; with the single-endpoint helpers, the two correlation bound functions and three further utilities, the package exports 23 functions in all. A user familiar with one endpoint type group can immediately locate the analogous functions for any other group.
+
+## Unified interface
+
+In addition to the separate `ss2*()` and `power2*()` functions, the package provides unified interface functions `twoCoprimary2*()` modeled after the conventions established by `stats::power.prop.test()` and `stats::power.t.test()` in base R. Each unified function accepts all design parameters together with exactly one of the following sets as `NULL`: `{n1, n2}` (triggering sample size calculation) or `{power, r}` (triggering power calculation). This allows the same function call syntax to serve both design modes:
+
+```r
+library(twoCoprimary)
+
+# Sample size mode (n1, n2 = NULL)
+twoCoprimary2Continuous(
+  delta1 = 0.5, delta2 = 0.5, sd1 = 1, sd2 = 1,
+  rho = 0.5, power = 0.8, r = 1, alpha = 0.025
+)
+
+# Power mode (power = NULL, r implied by n1/n2)
+twoCoprimary2Continuous(
+  n1 = 100, n2 = 100,
+  delta1 = 0.5, delta2 = 0.5, sd1 = 1, sd2 = 1,
+  rho = 0.5, alpha = 0.025
+)
+```
+
+## Sequential search algorithm for sample size determination
+
+A key design decision is the use of a single, centralized sequential search algorithm across all five endpoint type combinations, implemented as an internal function `.ss_sequential_search()` and described as Algorithm 1 in @Homma_2025. The algorithm initializes $n_{2}$ from the single-endpoint sample size formula applied separately to each endpoint (taking the larger value), then adjusts $n_{2}$ monotonically by decrementing or incrementing by 1 until the target power is met, and finally sets $n_{1} = \lceil r \cdot n_{2} \rceil$ and $N = n_{1} + n_{2}$.
+
+For the exact binary method, the power function is not monotone in $n_{2}$ (the saw-tooth pattern), so the returned $n_{2}$ is the smallest value found by the local search from the initialization point. A subtle but consequential detail involves floating-point comparisons: to avoid overshooting by one subject due to numerical noise near the power threshold, the package uses the tolerance-aware operators `%>=%` and `%<<%` from \CRANpkg{fpCompare}.
+
+## Utility functions
+
+The package exports several utility functions with standalone value. `dbibinom()` computes the probability mass function of the bivariate binomial distribution $\mathrm{BiBin}(N, p_{1}, p_{2}, \rho)$ [@Homma_2025], accepting vectorized arguments exploited internally for rejection region enumeration. `rr1Binary()` computes the rejection region for a single binary endpoint for each of the five supported exact test methods, and is exposed as an exported function to allow users to inspect rejection regions directly for regulatory documentation. `corrbound2Binary()` and `corrbound2MixedCountContinuous()` compute valid correlation ranges via the Fréchet--Hoeffding bounds [@Nelsen_2006] based on @Prentice_1988 and @Homma_2024, respectively, and the package raises an informative error when a user-supplied correlation violates these bounds.
+
+## S3 methods, documentation, and testing
+
+The package defines three S3 methods. `print.twoCoprimary()` provides a structured display of sample size or power results, including the input parameters and output quantities formatted for readability. `print.twoCoprimary_table()` formats the output of `design_table()`, which produces a matrix of sample sizes or powers across a grid of parameter combinations and correlation values in the style of the published tables in @Sozu_2011, @Sozu_2012, and @Homma_2024. `plot.twoCoprimary()` produces three types of publication-ready figures from a `"twoCoprimary"` object: a power curve as a function of sample size (`type = "power_curve"`), a sample size curve as a function of correlation (`type = "sample_size_rho"`), and a contour plot of combinations of effect sizes that achieve the target power (`type = "effect_contour"`, currently implemented for two continuous endpoints only). The plot type is auto-detected from the object if not specified.
+
+All 23 exported functions and the three S3 methods are documented with \CRANpkg{roxygen2}-formatted help pages including parameter descriptions, return value specifications, and worked examples. Six vignettes provide extended narrative documentation for each endpoint type combination, including derivation summaries, worked examples, and numerical validation against published tables. A \CRANpkg{pkgdown} documentation site is hosted at <https://gosukehommaEX.github.io/twoCoprimary/>. The test suite, implemented using \CRANpkg{testthat}, exercises every exported function and every S3 method. Continuous integration across macOS, Windows, and Ubuntu is provided via GitHub Actions using the standard `r-lib/actions` workflow, testing against R-release, R-devel, and R-oldrel-1. The package passed `R CMD check` with zero errors, warnings, and notes on all platforms prior to CRAN submission.
+
+## Computational considerations
+
+Four of the five endpoint type combinations evaluate a bivariate normal integral at each candidate sample size and return in well under a second. Reaching that for the mixed count and continuous case required one design decision. Its correlation bounds have no closed form and are obtained by numerical integration over the support of the count distribution, and they depend only on the event rates, the dispersion parameter and the two moments of the continuous endpoint, so they cannot change with the sample size. Validating them once before the sequential search rather than at every candidate size shortens that search by about an order of magnitude. The exception among the five is the exact binary method, whose cost is worth describing because it determines what problem sizes are practical.
+
+The exact power is a sum over the rejection region of each endpoint. Enumerating that region gives a number of cells that grows like $n^{2}$, and forming the co-primary power as a product over the two endpoints therefore involves objects of order $n^{4}$ in both time and memory. At $n_{1} = n_{2} = 200$ that intermediate requires about 4 GB, which is beyond what many machines will allocate. Summing over the second group first turns the same quantity into two matrix products of order $n + 1$, reducing the cost to $O(n^{3})$ and the memory to a negligible amount, with agreement to within $10^{-16}$ against the original expression. After this reformulation the remaining cost is the construction of the bivariate binomial probability mass matrix, which is implemented in C++ through \CRANpkg{Rcpp} [@Rcpp]: at $N = 200$ it takes under a tenth of a second against about two seconds for the equivalent R code. End to end, the Boschloo design of the Usage examples returns $N = 368$ in under two seconds.
+
+The two exact unconditional tests maximize a null tail probability over a nuisance parameter on a finite grid, whose size is the `n_grid` argument with a default of 100. A coarse grid can only understate the maximum, so it can only enlarge the rejection region. In practice the default is ample: at $n_{1} = n_{2} = 20$ and $40$ with $\alpha = 0.025$, the rejection regions of both tests are identical at grid sizes of 25, 50, 100, 200, 400 and 800 points and at a reference grid of 4000, and for a representative design the required sample size is unchanged from 25 to 400 points. Cost grows roughly in proportion to `n_grid`, so a finer grid is inexpensive to try when a design sits close to a decision boundary.
+
+One further case deserves a note. For mixed continuous and binary endpoints, Fisher's exact test has no closed-form joint distribution with the $t$ statistic, so its power is obtained by Monte Carlo integration over the latent variables. The result therefore varies between calls unless a seed is set, and because the sequential search compares a simulated power against the target, the returned sample size can move by a subject or two between runs. Increasing `nMC` reduces both effects at a proportional cost.
+
+# Usage examples
+
+This section illustrates the core workflows of \CRANpkg{twoCoprimary} for each of the five endpoint type combinations. For each combination, we demonstrate sample size calculation, power calculation, and visualization using the `plot()` S3 method. All examples assume a one-sided significance level of $\alpha = 0.025$ and a target power of $1 - \beta = 0.80$ unless stated otherwise.
+
+To begin, we load the \CRANpkg{twoCoprimary} package into the R session [@R2026]. For other auxiliary operations, such as data manipulation, we use the `::` operator to specify the namespace (e.g., `dplyr::mutate()`) to ensure clarity and avoid masking issues. The examples use \CRANpkg{tibble} [@tibble], \CRANpkg{dplyr} [@dplyr], \CRANpkg{tidyr} [@tidyr], and \CRANpkg{readr} [@readr] for these operations, and the tables in this article are produced with \CRANpkg{knitr} [@knitr] and \CRANpkg{kableExtra} [@kableExtra].
+
+```{r}
+library(twoCoprimary)
+```
+
+## Two continuous endpoints
+
+The first example is motivated by Alzheimer's disease trials, in which a cognitive endpoint (e.g., ADAS-cog) and a functional endpoint (e.g., ADCS-ADL) are required as two co-primary continuous endpoints. We consider a balanced two-arm trial ($r = 1$) with equal standardized effect sizes $\delta_{1}^{\ast} = \delta_{2}^{\ast} = 0.5$ and within-subject correlation $\rho = 0.5$ under the known-variance assumption.
+
+```{r cont-ss}
+result_cont <- ss2Continuous(
+  delta1 = 0.5, delta2 = 0.5,
+  sd1 = 1, sd2 = 1,
+  rho = 0.5, r = 1,
+  alpha = 0.025, beta = 0.2,
+  known_var = TRUE
+)
+print(result_cont)
+```
+
+To illustrate the benefit of accounting for correlation, we compute the required sample size across a range of $\rho$ values and confirm that the achieved power at the computed sample size meets the target.
+
+```{r cont-corr-impact}
+rho_values <- c(0, 0.3, 0.5, 0.8)
+N_by_rho <- sapply(rho_values, function(rho) {
+  ss2Continuous(
+    delta1 = 0.5, delta2 = 0.5, sd1 = 1, sd2 = 1,
+    rho = rho, r = 1, alpha = 0.025, beta = 0.2,
+    known_var = TRUE
+  )$N
+})
+pct_suffix <- if (knitr::is_latex_output()) "\\%" else "%"
+reduction_vals <- paste0(round((1 - N_by_rho / N_by_rho[1]) * 100, 1), pct_suffix)
+```
+
+```{r cont-corr-impact-table, echo=FALSE}
+kable_out(
+    data.frame(
+        rho       = rho_values,
+        N         = N_by_rho,
+        Reduction = reduction_vals
+    ),
+    align     = "r",
+    col.names = c("$\\rho$", "Total $N$", "Reduction vs. $\\rho=0$"),
+    caption   = "Required total sample size by correlation (two continuous endpoints,
+               $\\delta_{1}^{\\ast} = \\delta_{2}^{\\ast} = 0.5$,
+               $\\alpha = 0.025$, $1-\\beta = 0.80$).",
+)
+```
+
+At $\rho = 0.8$, the required sample size is reduced by approximately 11% relative to the independence assumption. The `plot()` method draws the same relationship as a curve.
+
+```{r cont-plot, fig.width=5.5, fig.height=3.2, fig.cap="Required sample size per group against the correlation between two continuous co-primary endpoints, for the design of the first example. The dashed lines and the point mark the assumed correlation of 0.5. The required sample size decreases as the correlation increases.", fig.alt=alt_html("Line plot of the required sample size per group (vertical axis) against the correlation rho between the two endpoints (horizontal axis, 0 to 0.9). The line falls in small steps from left to right. Dashed green lines at rho = 0.5 and n = 79 cross at a green point labeled rho = 0.50, n = 79, N = 158.")}
+plot(result_cont, type = "sample_size_rho")
+```
+
+For the unknown-variance case, `known_var = FALSE` switches to Monte Carlo integration over the $t$-distribution, which adds one subject per group relative to the known-variance result at the same design parameters.
+
+## Two binary endpoints: asymptotic methods
+
+The second example is motivated by migraine trials, where the proportions of patients achieving headache pain freedom (endpoint 1) and freedom from the most bothersome symptom (endpoint 2) are co-primary binary endpoints. We consider response probabilities of $p_{1,1} = 0.40$ (treatment, endpoint 1), $p_{2,1} = 0.25$ (control, endpoint 1), $p_{1,2} = 0.35$ (treatment, endpoint 2), and $p_{2,2} = 0.20$ (control, endpoint 2), with a common within-group correlation of $\rho_{1} = \rho_{2} = 0.5$.
+
+Before specifying the correlation, we verify that the intended value lies within the correlation bounds for the given marginal probabilities.
+
+```{r bin-approx-bounds}
+corrbound2Binary(p1 = 0.40, p2 = 0.35)  # treatment group
+corrbound2Binary(p1 = 0.25, p2 = 0.20)  # control group
+```
+
+The sample size is then computed using the standard asymptotic normal (AN) test.
+
+```{r bin-approx-ss}
+result_bin_approx <- ss2BinaryApprox(
+  p11 = 0.40, p12 = 0.35,
+  p21 = 0.25, p22 = 0.20,
+  rho1 = 0.5, rho2 = 0.5,
+  r = 1, alpha = 0.025, beta = 0.2,
+  Test = "AN"
+)
+print(result_bin_approx)
+```
+
+Of the four methods available through the `Test` argument, the continuity-corrected variants (`"ANc"`, `"ASc"`) are more conservative and yield larger sample sizes, which may be preferable when marginal probabilities are moderate and sample sizes are in the range where the approximation may be less accurate.
+
+Power for a given $(n_{1}, n_{2})$ pair is computed by `power2BinaryApprox()`.
+
+## Two binary endpoints: exact methods
+
+When sample sizes are small to moderate or response probabilities are extreme, the exact framework of @Homma_2025 is preferred. We use the same response probability scenario as above but compute the sample size using Fisher's exact test.
+
+```{r bin-exact-ss}
+result_bin_exact <- ss2BinaryExact(
+  p11 = 0.40, p12 = 0.35,
+  p21 = 0.25, p22 = 0.20,
+  rho1 = 0.5, rho2 = 0.5,
+  r = 1, alpha = 0.025, beta = 0.2,
+  Test = "Fisher"
+)
+print(result_bin_exact)
+```
+
+The five supported exact tests can be compared directly by iterating over the `Test` argument.
+
+```{r bin-exact-compare}
+tests <- c("Chisq", "Fisher", "Fisher-midP", "Z-pool", "Boschloo")
+N_by_test <- sapply(tests, function(tst) {
+  ss2BinaryExact(
+    p11 = 0.40, p12 = 0.35, p21 = 0.25, p22 = 0.20,
+    rho1 = 0.5, rho2 = 0.5,
+    r = 1, alpha = 0.025, beta = 0.2,
+    Test = tst
+  )$N
+})
+```
+
+```{r bin-exact-compare-table, echo=FALSE}
+kable_out(
+    data.frame(Test = tests, N = N_by_test, row.names = NULL),
+    col.names = c("Test method", "Total $N$"),
+    caption   = "Total sample size by exact test method (two binary co-primary
+               endpoints, $\\alpha = 0.025$, $1-\\beta = 0.80$).",
+)
+```
+
+The chi-squared test is the most powerful of the five and yields the smallest sample size, whereas Fisher's exact test is the most conservative. The chi-squared test rejects on an asymptotic critical value, so it does not guarantee the nominal level, and @Homma_2025 report exact sizes above $\alpha$ in most of the designs they tabulate. They advise against its use at small to moderate sample sizes.
+
+## Mixed continuous and binary endpoints
+
+The fourth example is motivated by rheumatoid arthritis trials, where a continuous endpoint (structural joint damage) and a binary endpoint (e.g., ACR50 clinical response) are co-primary. We consider a standardized effect size of $\delta^{\ast} = 0.5$, response probabilities of $p_{1} = 0.60$ (treatment) and $p_{2} = 0.40$ (control), and a biserial correlation of $\rho = 0.5$. Note that the published formulas in @Sozu_2012 use $\kappa = n_{2}/n_{1}$; `ss2MixedContinuousBinary()` accepts $r = n_{1}/n_{2}$ and converts internally.
+
+```{r mixed-cb-ss}
+result_mixed_cb <- ss2MixedContinuousBinary(
+  delta = 0.5, sd = 1,
+  p1 = 0.60, p2 = 0.40,
+  rho = 0.5, r = 1,
+  alpha = 0.025, beta = 0.2,
+  Test = "AN"
+)
+print(result_mixed_cb)
+```
+
+The value supplied as `rho` is the biserial correlation between the observed continuous outcome and the latent variable underlying the binary outcome, and the mapping to $\gamma$ is handled internally [@Sozu_2012].
+
+## Mixed count and continuous endpoints
+
+The final example is motivated by COPD trials, where the annualized exacerbation rate (a negative binomial count outcome) and $\mathrm{FEV}_{1}$ change from baseline (a continuous outcome) are co-primary endpoints as required by EMA guidance. We specify a 20% reduction in exacerbation rate ($r_{1} = 1.0$ vs. $r_{2} = 1.25$ events per year), a dispersion parameter of $\nu = 0.8$, a follow-up time of $t = 1$ year, a mean difference of $\mu_{1} - \mu_{2} = -50\,\mathrm{mL}$ on $\mathrm{FEV}_{1}$ with standard deviation $\sigma = 250\,\mathrm{mL}$, and a within-subject correlation of $\rho_{1} = \rho_{2} = 0.5$.
+
+Because the Fréchet--Hoeffding bounds for the negative binomial and normal marginals are not available in closed form, we first verify that the intended correlation is feasible.
+
+```{r mixed-cc-bounds}
+corrbound2MixedCountContinuous(lambda = 1.25, nu = 0.8, mu = 0, sd = 250)
+```
+
+```{r mixed-cc-ss}
+result_mixed_cc <- ss2MixedCountContinuous(
+  r1 = 1.0, r2 = 1.25,
+  nu = 0.8, t = 1,
+  mu1 = -50, mu2 = 0, sd = 250,
+  rho1 = 0.5, rho2 = 0.5,
+  r = 1, alpha = 0.025, beta = 0.2
+)
+print(result_mixed_cc)
+```
+
+The arguments above follow the sign convention described in Section 2: benefit is a lower exacerbation rate ($r_{1} < r_{2}$) and a negative mean difference in $\mathrm{FEV}_{1}$.
+
+The sensitivity of the required sample size to the assumed correlation is illustrated below, along with validation that the achieved power at each computed sample size meets the target.
+
+```{r mixed-cc-sensitivity}
+rho_values <- c(0, 0.2, 0.4, 0.6, 0.8)
+results_cc <- lapply(rho_values, function(rho) {
+  ss <- ss2MixedCountContinuous(
+    r1 = 1.0, r2 = 1.25, nu = 0.8, t = 1,
+    mu1 = -50, mu2 = 0, sd = 250,
+    rho1 = rho, rho2 = rho,
+    r = 1, alpha = 0.025, beta = 0.2
+  )
+  pwr <- power2MixedCountContinuous(
+    n1 = ss$n1, n2 = ss$n2,
+    r1 = 1.0, r2 = 1.25, nu = 0.8, t = 1,
+    mu1 = -50, mu2 = 0, sd = 250,
+    rho1 = rho, rho2 = rho, alpha = 0.025
+  )
+  data.frame(rho = rho, N = ss$N,
+             achieved_power = round(pwr$powerCoprimary, 3))
+})
+```
+
+```{r mixed-cc-sensitivity-table, echo=FALSE}
+tab_cc <- do.call(rbind, results_cc)
+tab_cc$achieved_power <- sprintf("%.3f", tab_cc$achieved_power)
+kable_out(
+  tab_cc,
+  align     = "r",
+  col.names = c("$\\rho$", "Total $N$", "Achieved power"),
+  caption   = "Required sample size and achieved power by correlation
+               (mixed count and continuous co-primary endpoints,
+               $\\alpha = 0.025$, $1-\\beta = 0.80$).",
+)
+```
+
+Achieved power meets or slightly exceeds the target of 0.80 at each computed sample size.
+
+## Estimating the correlation from preliminary data
+
+The correlation between the two endpoints is the one design input with no counterpart in a single-endpoint calculation, and in practice it is the hardest to justify. Two routes are common, and both end at a value that can be passed to the `rho` arguments.
+
+When individual data from a prior trial or a natural history cohort are available, the patient-level correlation for two continuous endpoints is the sample correlation of the two outcomes.
+
+```{r corr-cont}
+# Change from baseline on a cognitive and a functional scale, prior cohort
+adas <- c(-18.6, -9.3, -24.0, -4.2, -16.5, -6.6, -21.3, -14.4,
+          -2.7, -20.7, -11.1, -15.0, -8.4, -22.8, -12.6)
+adl <- c(-12.3, -4.2, -15.6, -9.0, -21.3, -15.6, -17.7, -10.8,
+         1.5, -24.9, -10.8, -13.2, -14.7, -12.9, -18.3)
+c(rho_hat = cor(adas, adl))
+cor.test(adas, adl)$conf.int
+```
+
+With fifteen patients the point estimate is 0.60 and the 95% confidence interval runs from 0.13 to 0.85. This is the usual situation: the correlation is estimated far less precisely than the means, so carrying the interval through the sample size calculation is more informative than carrying the point estimate alone. For the Alzheimer's design of the first example, the two limits give 82 and 72 patients per group against 77 at the point estimate and 83 under independence, so the interval on the correlation spans ten subjects per group.
+
+For two binary endpoints the correlation is obtained from the joint two-by-two table of responses in the sense of @Prentice_1988, using the marginal response probabilities and the probability of responding on both endpoints.
+
+```{r corr-bin}
+# Joint responses on the two endpoints in a prior study of 120 patients
+prior <- matrix(c(31, 17, 11, 61), nrow = 2, byrow = TRUE)
+n_prior <- sum(prior)
+p1_hat <- sum(prior[1, ]) / n_prior
+p2_hat <- sum(prior[, 1]) / n_prior
+phi_hat <- prior[1, 1] / n_prior
+rho_hat <- (phi_hat - p1_hat * p2_hat) /
+  sqrt(p1_hat * (1 - p1_hat) * p2_hat * (1 - p2_hat))
+round(rho_hat, 2)
+```
+
+An estimate obtained this way is admissible only if it lies inside the correlation bounds of the response probabilities the design assumes, which are not those of the prior study. The bounds for the migraine design were computed earlier with `corrbound2Binary()`, and the estimate of 0.51 lies inside both. The binding constraint is the control group upper limit of 0.866 rather than the treatment group limit of 0.899, which is the general pattern: the group with the more extreme response probabilities restricts the correlation more tightly. A value outside the bounds raises an error in the sample size functions, and `design_table()` returns `NA` for the corresponding cells rather than a number.
+
+A sensitivity analysis over the plausible range completes the argument. For the migraine design the required sample size falls from 190 patients per group under independence to 181 at the estimate and 166 at a correlation of 0.86, just below the upper bound, a span of 24 subjects per group between independence and the upper bound. A design that is robust in this sense can be planned at the lower end of the interval, or under independence when the correlation cannot be estimated at all, at a cost that is quantified rather than assumed.
+
+## Design tables and figures for protocol development
+
+A protocol has to justify the sample size over a range of plausible assumptions rather than at a single point. `design_table()` evaluates a grid of parameter combinations against a set of correlation values in one call, and its `print()` method lays the result out with the parameters on the left and one column per correlation, in the style of the published tables of @Sozu_2011. The following extends the migraine design above by varying the response probability of the treatment group on endpoint 1.
+
+```{r design-table-usage}
+grid_bin <- expand.grid(
+  p11 = c(0.35, 0.40, 0.45),
+  p12 = 0.35, p21 = 0.25, p22 = 0.20
+)
+design_table(
+  param_grid = grid_bin,
+  rho_values = c(0, 0.3, 0.5, 0.8),
+  r = 1, alpha = 0.025, beta = 0.2,
+  endpoint_type = "binary", Test = "AN"
+)
+```
+
+The layout is intended to be transferred into a protocol as it stands. It also shows that the benefit of accounting for the correlation depends on where the design sits: at $p_{1,1} = 0.45$ the total sample size falls from 304 to 282 as $\rho$ moves from 0 to 0.8, whereas at $p_{1,1} = 0.35$, where the first endpoint dominates the requirement and the second contributes little, it falls only from 668 to 658. The same function serves the other four endpoint type combinations through the `endpoint_type` argument, and switches from sample size to power when the grid supplies `n1` and `n2`.
+
+The `plot()` method covers the complementary need. Besides the sample size curve shown earlier, `type = "effect_contour"` draws the combinations of the two effect sizes that reach the target power at the sample size of the current design. The contour is the more useful of the two at the planning stage, because the effect size assumed for one endpoint is often better established than that for the other, and the plot shows how much of the design margin is lost when the weaker assumption turns out to be optimistic.
+
+```{r effect-contour, fig.width=5.0, fig.height=3.8, fig.cap="Contours of the overall power over the standardized effect sizes of two continuous co-primary endpoints, at the sample size of the Alzheimer's design. The point marks the design assumption, which attains the target power of 0.80. The L-shaped contours show that power is limited by the smaller of the two effect sizes.", fig.alt=alt_html("Contour plot of the overall power, with the standardized effect size of endpoint 1 (0.2 to 1.0) on the horizontal axis and that of endpoint 2 (0.2 to 1.0) on the vertical axis. Blue contour lines are labeled with power levels in steps of 10 percentage points, up to 90 percent. Each contour has a vertical arm that rises to the top of the plot and a horizontal arm that runs to the right edge, joined by a rounded corner near the diagonal; contours for higher power lie further up and to the right. A red point is drawn at an effect size of 0.5 for both endpoints.")}
+plot(result_cont, type = "effect_contour")
+```
+
+The right angle of each contour is a direct picture of the intersection-union structure. Power is governed by whichever endpoint is less well supported, so an effect size that is generous on one endpoint buys almost nothing once the other falls below its requirement.
+
+# Validation
+
+We validate \CRANpkg{twoCoprimary} by reproducing sample sizes reported in the five underlying methodological publications. @Sozu_2010 and @Sozu_2012 state that their results were computed in SAS, and where a discrepancy against those tables appears we explain its source and magnitude. @Sozu_2011 do not report which software they used.
+
+## Source of discrepancy against the published tables
+
+One block of published values does not reproduce from the parameters as they are printed. Table III of @Sozu_2010 gives the response probabilities to two decimal places, and the twelve entries printed at $p_{1,1} = 0.87$ come out one subject (AN) or two subjects (ANc, AS and ASc) below the published sample sizes. Recomputing that block at $p_{1,1} = 0.868$ returns all twelve published values with no deviation. That value is not a guess. This is the only block in the section whose two endpoints carry different marginal probabilities, so $p_{1,1}$ is not a free assumption but is fixed by the requirement that the two standardized effect sizes agree, and solving that requirement returns 0.868. The published table reports both effect sizes as 0.29, which $p_{1,1} = 0.87$ would not give. The difference therefore lies in the rounding of a derived quantity as it was printed, not in the calculation. The other 124 entries of that table reproduce exactly.
+
+The two articles by @Homma_2024 and @Homma_2025 were implemented in R from the outset, and the results of \CRANpkg{twoCoprimary} for those two endpoint type combinations agree exactly with the published tables.
+
+## Two continuous endpoints: Sozu et al. (2011) Table 1
+
+Table 1 of @Sozu_2011 reports sample sizes per group for two co-primary continuous endpoints across four correlation values ($\rho = 0, 0.3, 0.5, 0.8$) and the fifteen combinations of standardized effect sizes with $\delta_{1}^{\ast} \leq \delta_{2}^{\ast}$ taken from $\{0.20, 0.25, 0.30, 0.35, 0.40\}$, at $\alpha = 0.025$ and $1 - \beta = 0.80$ under the known-variance assumption. The following code reproduces all sixty sample sizes.
+
+```{r val-cont}
+param_grid_cont <- expand.grid(
+  delta1 = c(0.20, 0.25, 0.30, 0.35, 0.40),
+  delta2 = c(0.20, 0.25, 0.30, 0.35, 0.40),
+  sd1 = 1, sd2 = 1
+) |>
+  dplyr::filter(delta2 >= delta1) |>
+  dplyr::arrange(delta1, delta2)
+
+val_cont <- design_table(
+  param_grid    = param_grid_cont,
+  rho_values    = c(0, 0.3, 0.5, 0.8),
+  r = 1, alpha = 0.025, beta = 0.2,
+  endpoint_type = "continuous"
+)
+# Convert total N to per-group n
+val_cont[, grep("^rho_", names(val_cont))] <-
+  val_cont[, grep("^rho_", names(val_cont))] / 2
+```
+
+```{r val-cont-table, echo=FALSE}
+kable_out(
+    val_cont,
+    col.names = c("$\\delta_1^*$", "$\\delta_2^*$", "$\\sigma_1$",
+                  "$\\sigma_2$", "$\\rho=0$", "$\\rho=0.3$",
+                  "$\\rho=0.5$", "$\\rho=0.8$"),
+    caption   = "Sample size per group reproducing Sozu et al. (2011) Table 1
+                   ($\\alpha = 0.025$, $1-\\beta = 0.80$, known variance).
+                   All entries agree exactly with the published table.",
+)
+```
+
+All entries agree exactly with Table 1 of @Sozu_2011, so no question of a threshold-crossing discrepancy arises for this endpoint type combination.
+
+## Two binary endpoints: Sozu et al. (2010) Table III
+
+@Sozu_2010 provide Table III covering four test methods (AN, ANc, AS, ASc) and negative correlations.
+
+```{r val-bin-approx}
+param_grid_bin <- tibble::tibble(
+  p11 = c(0.70, 0.87, 0.90, 0.95),
+  p12 = c(0.70, 0.70, 0.90, 0.95),
+  p21 = c(0.50, 0.70, 0.70, 0.90),
+  p22 = c(0.50, 0.50, 0.70, 0.90)
+)
+
+val_bin <- do.call(rbind, lapply(c("AN", "ANc", "AS", "ASc"), function(tst) {
+  design_table(
+    param_grid = param_grid_bin,
+    rho_values = c(-0.3, 0, 0.3, 0.5, 0.8),
+    r = 1, alpha = 0.025, beta = 0.2,
+    endpoint_type = "binary", Test = tst
+  ) |> dplyr::mutate(Test = tst)
+})) |>
+  dplyr::mutate(across(starts_with("rho_"), ~ . / 2)) |>
+  tidyr::pivot_longer(starts_with("rho_"), names_to = "rho",
+                      values_to = "n",
+                      names_transform = list(rho = readr::parse_number)) |>
+  tidyr::pivot_wider(names_from = Test, values_from = n) |>
+  tidyr::drop_na()
+```
+
+```{r val-bin-approx-table, echo=FALSE}
+kable_out(
+    val_bin,
+    col.names = c("$p_{1,1}$", "$p_{1,2}$", "$p_{2,1}$", "$p_{2,2}$",
+                  "$\\rho$", "AN", "ANc", "AS", "ASc"),
+    caption   = "Sample size per group reproducing Sozu et al. (2010) Table III
+                   ($\\alpha = 0.025$, $1-\\beta = 0.80$). Every entry reproduces
+                   the published value except the twelve printed at
+                   $p_{1,1} = 0.87$, which come out one to two subjects below it
+                   and which reproduce exactly at $p_{1,1} = 0.868$; achieved
+                   power at all reported sample sizes meets the 80\\% target.",
+)
+```
+
+The twelve entries that do not reproduce are the block discussed above, and recomputing the power at the sample sizes of Table 5 with `power2BinaryApprox()` confirms that the target of 0.80 is maintained or exceeded in every design.
+
+## Two binary endpoints: Homma and Yoshida (2025) Table 4
+
+Table 4 of @Homma_2025 reports total sample sizes for four exact test procedures (Chisq, Fisher, Z-pool, Boschloo) across four correlations ($\rho = 0, 0.3, 0.5, 0.8$), two allocation ratios ($r = 1, 2$) and three significance levels, with $p_{1,1} = p_{1,2} = 0.54$, $p_{2,1} = p_{2,2} = 0.25$ and $1 - \beta = 0.90$. We reproduce the $\alpha = 0.025$ block.
+
+```{r val-bin-exact}
+param_grid_exact <- tibble::tibble(
+  p11 = 0.54, p12 = 0.54, p21 = 0.25, p22 = 0.25
+)
+
+val_exact <- do.call(rbind, lapply(c("Chisq", "Fisher", "Z-pool", "Boschloo"),
+                                   function(tst) {
+  do.call(rbind, lapply(1:2, function(rv) {
+    design_table(
+      param_grid = param_grid_exact,
+      rho_values = c(0, 0.3, 0.5, 0.8),
+      r = rv, alpha = 0.025, beta = 0.1,
+      endpoint_type = "binary", Test = tst
+    ) |> dplyr::mutate(r = rv, Test = tst)
+  }))
+})) |>
+  tidyr::pivot_longer(starts_with("rho_"), names_to = "rho",
+                      values_to = "N",
+                      names_transform = list(rho = readr::parse_number)) |>
+  dplyr::select(r, rho, Test, N) |>
+  tidyr::pivot_wider(names_from = Test, values_from = N)
+```
+
+```{r val-bin-exact-table, echo=FALSE}
+kable_out(
+    val_exact,
+    col.names = c("$r$", "$\\rho$", "Chisq", "Fisher", "Z-pool", "Boschloo"),
+    caption   = "Total sample size reproducing Homma and Yoshida (2025) Table 4
+                   ($p_{1,1} = p_{1,2} = 0.54$, $p_{2,1} = p_{2,2} = 0.25$,
+                   $\\alpha = 0.025$, $1-\\beta = 0.90$). All values agree
+                   exactly with the published table, as the original
+                   implementation used standalone R code.",
+)
+```
+
+All entries reproduce the corresponding block of Table 4 of @Homma_2025 exactly. Because the original article used standalone R code implementing the same bivariate binomial distribution as \CRANpkg{twoCoprimary}, no numerical discrepancy is expected or observed. While preparing this article we examined the two exact unconditional tests more closely and found that the earlier implementation, including the standalone code behind the published table, accumulated null probabilities along an arbitrary ordering of outcomes rather than grouping outcomes that share the value of the ordering statistic. The corrected rejection regions agree cell for cell with those of the \CRANpkg{Exact} package [@Exact] at $\alpha = 0.01$, $0.025$ and $0.05$. The correction leaves every design reported in this article unchanged, and leaves 95 of the 96 entries of the published table unchanged; the remaining entry, at $\alpha = 0.05$, changes from 144 to 147.
+
+## Mixed continuous and binary endpoints: Sozu et al. (2012) Table 2
+
+Table 2 of @Sozu_2012 reports sample sizes per group for the PREMIER study scenario ($\delta_{1} = 4.4$, $p_{1} = 0.59$, $p_{2} = 0.46$) across four standard deviations ($\sigma = 19, 20, 21, 22$) and four correlations, using the AN method. Note that @Sozu_2012 parameterize the allocation ratio as $\kappa = n_{2}/n_{1}$; the results below use `r=1` ($\kappa = 1$, balanced design) for direct comparability.
+
+```{r val-mixed-cb}
+param_grid_cb_val <- expand.grid(
+  delta = 4.4, sd = c(19, 20, 21, 22),
+  p1 = 0.59, p2 = 0.46
+)
+
+val_cb <- design_table(
+  param_grid    = param_grid_cb_val,
+  rho_values    = c(0, 0.3, 0.5, 0.8),
+  r = 1, alpha = 0.025, beta = 0.2,
+  endpoint_type = "mixed_cont_binary", Test = "AN"
+)
+val_cb[, grep("^rho_", names(val_cb))] <-
+  val_cb[, grep("^rho_", names(val_cb))] / 2
+```
+
+```{r val-mixed-cb-table, echo=FALSE}
+kable_out(
+    val_cb,
+    col.names = c("$\\delta$", "$\\sigma$", "$p_1$", "$p_2$",
+                  "$\\rho=0$", "$\\rho=0.3$", "$\\rho=0.5$", "$\\rho=0.8$"),
+    caption   = "Sample size per group reproducing Sozu et al. (2012) Table 2
+                   ($\\alpha = 0.025$, $1-\\beta = 0.80$, AN method,
+                   $\\kappa = 1$). All sixteen entries reproduce the published
+                   values exactly.",
+)
+```
+
+All sixteen entries agree exactly with Table 2 of @Sozu_2012. @Sozu_2012 also tabulate Fisher's exact test for this endpoint type combination in Supporting Information Table S5, at response probabilities between 0.80 and 0.99 where the asymptotic methods are least reliable. Because the overall power there is obtained by Monte Carlo integration over the latent variables, agreement is assessed against the published realized power rather than against a sample size: at each of the 24 published designs the package reproduces the published overall power to within three Monte Carlo standard errors, and re-running the sequential search on the twelve designs with the smallest sample sizes returns the published value to within one subject per group.
+
+```{r val-mixed-cb-power}
+# Spot-check: verify achieved power for delta=4.4, sd=19, rho=0.3
+pwr_check <- power2MixedContinuousBinary(
+  n1 = 340, n2 = 340,
+  delta = 4.4, sd = 19,
+  p1 = 0.59, p2 = 0.46,
+  rho = 0.3, alpha = 0.025, Test = "AN"
+)
+cat("Achieved co-primary power:", round(pwr_check$powerCoprimary, 4), "\n")
+```
+
+## Mixed count and continuous endpoints: Homma and Yoshida (2024) Table 1
+
+Table 1 of @Homma_2024 reports simulated power at the sample sizes derived from the proposed formula for two cases (A and B) and two copula types (Clayton and Frank). We reproduce the sample sizes underlying Case B (event rates $r_{2} = 2$, $r_{1} = 1$, $\nu = 3$ and $5$, $\mu_{1} = -50$, $\mu_{2} = 0$, $\sigma = 75$, $\alpha = 0.025$, $1 - \beta = 0.90$) and verify the achieved analytic power.
+
+```{r val-mixed-cc}
+scenarios_cc <- expand.grid(nu = c(3, 5), rho = c(0, 0.2, 0.4, 0.6, 0.8))
+
+val_cc <- do.call(rbind, lapply(seq_len(nrow(scenarios_cc)), function(i) {
+  nu_val  <- scenarios_cc$nu[i]
+  rho_val <- scenarios_cc$rho[i]
+  ss <- ss2MixedCountContinuous(
+    r1 = 1, r2 = 2, nu = nu_val, t = 1,
+    mu1 = -50, mu2 = 0, sd = 75,
+    rho1 = rho_val, rho2 = rho_val,
+    r = 1, alpha = 0.025, beta = 0.1
+  )
+  pwr <- power2MixedCountContinuous(
+    n1 = ss$n1, n2 = ss$n2,
+    r1 = 1, r2 = 2, nu = nu_val, t = 1,
+    mu1 = -50, mu2 = 0, sd = 75,
+    rho1 = rho_val, rho2 = rho_val, alpha = 0.025
+  )
+  data.frame(nu = nu_val, rho = rho_val,
+             n_per_group = ss$n2, N = ss$N,
+             achieved_power = round(pwr$powerCoprimary, 3))
+}))
+```
+
+```{r val-mixed-cc-table, echo=FALSE}
+kable_out(
+    val_cc,
+    col.names = c("$\\nu$", "$\\rho$", "$n$ per group", "$N$",
+                  "Achieved power"),
+    caption   = "Sample sizes and achieved analytic power reproducing Case B
+                   of Homma and Yoshida (2024) Table 1 (event rates $r_2 = 2$, $r_1 = 1$,
+                   $\\mu_1 = -50$, $\\mu_2 = 0$, $\\sigma = 75$,
+                   $\\alpha = 0.025$, $1-\\beta = 0.90$). All values agree
+                   exactly with the published table.",
+)
+```
+
+Sample sizes agree exactly with those in Table 1 of @Homma_2024, and the achieved power meets or slightly exceeds the 0.90 target throughout.
+
+## Summary of validation
+
+```{r val-summary, echo=FALSE}
+amp <- if (knitr::is_latex_output()) "\\&" else "&"
+kable_out(
+    data.frame(
+        Endpoint_type = c("Two continuous", "Two binary (asymptotic)",
+                          "Two binary (exact)", "Mixed continuous--binary",
+                          "Mixed count--continuous"),
+        Reference     = c("Sozu et al. (2011)", "Sozu et al. (2010)",
+                          paste0("Homma ", amp, " Yoshida (2025)"),
+                          "Sozu et al. (2012)",
+                          paste0("Homma ", amp, " Yoshida (2024)")),
+        Original_tool = c("Not stated", "SAS", "R", "SAS", "R"),
+        Agreement     = c("Exact", "Exact*", "Exact",
+                          "Within 1 subject", "Exact")
+    ),
+    col.names = c("Endpoint type", "Reference", "Software", "Agreement"),
+    caption   = "Summary of validation results across five endpoint type
+               combinations. The software column reports what the source
+               article states; Sozu et al. (2011) do not report it. The
+               asterisk marks Table III of Sozu et al. (2010), whose twelve
+               entries printed at $p_{1,1} = 0.87$ come out one to two subjects
+               low at that value and reproduce exactly at the unrounded 0.868.",
+)
+```
+
+Together with Supporting Information Table S5 of @Sozu_2012, six published tables are reproduced. All reproduced values agree exactly with the published tables for the two combinations whose original results were produced in R (exact binary and count--continuous), and also for two continuous endpoints. For the asymptotic binary case, 124 of the 136 entries of Table III of @Sozu_2010 reproduce exactly and the remaining twelve reproduce exactly once the rounding of the printed $p_{1,1}$ is undone. For the mixed continuous and binary case, Table 2 of @Sozu_2012 reproduces exactly and the Fisher column of Supporting Information Table S5 agrees to within one subject per group. In all cases, the achieved power at the sample size the package returns meets or exceeds the nominal target, up to Monte Carlo error where that power is obtained by simulation.
+
+# Discussion and conclusion
+
+The \CRANpkg{twoCoprimary} package provides the first unified, publicly available implementation in R of sample size and power calculation methods for clinical trials with two co-primary endpoints, covering five combinations of endpoint types: two continuous, two binary (asymptotic), two binary (exact), mixed continuous and binary, and mixed count (negative binomial) and continuous. All methods are grounded in published, peer-reviewed methodology and validated against the numerical results reported in the underlying articles. The package is available on CRAN, passes `R CMD check` with zero errors, warnings, and notes across three operating systems, is documented through six vignettes and a \CRANpkg{pkgdown} site, and carries a \CRANpkg{testthat} suite that exercises every exported function.
+
+A central contribution is the practical unification of methods that were previously scattered across supplementary code files attached to individual articles, each of which a user had to locate, adapt and integrate separately. A consistent interface, systematic naming conventions and a shared sequential search across all five endpoint types lower that burden for statisticians planning trials in the disease areas where co-primary endpoints are required.
+
+A key practical insight that the package makes quantitatively accessible is the benefit of accounting for inter-endpoint correlation. Treating correlated co-primary endpoints as independent systematically overestimates the required sample size, by about 11% at $\rho = 0.8$ for two continuous endpoints with equal effect sizes and by rather less for the mixed combinations, where dichotomizing a latent variable or modeling overdispersion absorbs part of the shared information. The tables in the Usage examples and Validation sections give the magnitude for each endpoint type combination. For the exact binary methods, accounting for correlation reduces the sample size while also giving more accurate Type I error control than the asymptotic approximations in small to moderate samples [@Homma_2025].
+
+The package has several limitations that users should be aware of. First, all implemented methods assume a two-arm parallel-group superiority design with a fixed sample size. Extensions to group-sequential designs with co-primary endpoints, including the stopping rules and futility boundaries that such designs require, have been studied [@Asakura_2014; @Hamasaki_2018], and blinded or unblinded sample size re-estimation using interim correlation estimates has been discussed in the context of continuous endpoints [@Kunz_2017], but neither of these is currently implemented in \CRANpkg{twoCoprimary}. Second, the package is restricted to exactly two co-primary endpoints; extensions to three or more co-primary endpoints, which involve higher-dimensional multivariate normal and multivariate binomial distributions, are available in the literature [@Sozu_2011] but are not yet supported. Third, the mixed count-continuous method assumes a common dispersion parameter $\nu$ across treatment groups and homoscedasticity of the continuous endpoint. Although robustness of the Wald test under unequal dispersion has been demonstrated when sample sizes are not small [@Homma_2024], this assumption should be examined in the context of specific applications.
+
+Two further limitations concern how flexibly a design can be specified. The intersection-union test requires each null hypothesis to be rejected at level $\alpha$, so there is no significance level to apportion between the endpoints and the notion of weighting one hypothesis more heavily than the other does not arise within this framework. Differences in clinical importance can still be expressed through the effect sizes, since specifying $\delta_{1}^{\ast} \neq \delta_{2}^{\ast}$ makes the two individual powers asymmetric and Table 4 covers such cases. What the package does not provide is the inverse operation, determining the sample size from separately specified target powers for the two endpoints, and this would be a natural addition. The second limitation concerns the count endpoint, which is modeled as negative binomial and therefore accommodates overdispersion but not zero inflation. Sample size methodology for zero-inflated count endpoints in a co-primary setting has not been established, and the package restricts itself to implementations of published and peer-reviewed methods. Extending it would require the variance of $\hat{\beta}_{1}$ to be re-derived under a zero-inflated negative binomial model, after which the result would fit the existing framework unchanged.
+
+In conclusion, \CRANpkg{twoCoprimary} addresses a recognized gap in the R ecosystem for clinical trial design software. It consolidates methodologically rigorous, validated implementations across the five most practically important two-co-primary endpoint type combinations into a single, consistently designed package with a unified interface. The package is available from CRAN at <https://CRAN.R-project.org/package=twoCoprimary> (version 1.1.1, MIT License) and its source code and issue tracker are hosted at <https://github.com/gosukehommaEX/twoCoprimary>.
