@@ -1,0 +1,1940 @@
+---
+title: 'FastKRR: An R Package for Efficient Kernel Ridge Regression with RcppArmadillo'
+date: '2026-12-31'
+abstract: |
+  Standard kernel ridge regression (KRR) becomes computationally demanding as the sample size grows because exact fitting typically requires cubic time and quadratic memory in sample size. We introduce FastKRR, an R package for efficient KRR with both exact and approximate solvers. For datasets of moderate size, the package provides a high-performance exact implementation based on optimized C++ linear-algebra routines. For larger problems, it implements three scalable low-rank approximation strategies—Nyström approximation, pivoted Cholesky decomposition, and random Fourier features—and uses the Woodbury identity to reduce the cost of model fitting. The computational backend is written in C++ using RcppArmadillo and supports multi-threaded computation through OpenMP when available. FastKRR also offers three complementary approaches to hyperparameter selection. In addition to conventional cross-validation, it supports sequential-testing cross-validation through the CVST package. It also includes a restricted maximum likelihood (REML) criterion implemented in C++, which optimizes the regularization parameter continuously rather than over a grid. FastKRR models integrate with tidymodels workflows for preprocessing, resampling, tuning, and evaluation. Through a unified interface, FastKRR combines an optimized exact solver, scalable approximations, and flexible model-selection tools. This design makes KRR practical across a broad range of applications.
+draft: no
+author:
+- name: Gyeongmin Kim
+  affiliation: Sungshin Women's University and Seoul National University
+  address:
+  - Department of Statistics, Sungshin Women's University
+  - 2, Bomun-ro 34da-gil, Seongbuk-gu, Seoul 02844, Republic of Korea
+  - Department of Public Health Science, Graduate School of Public Health, Seoul National
+    University
+  - 1, Gwanak-ro, Gwanak-gu, Seoul 08826, Republic of Korea
+  orcid: 0009-0001-8116-4749
+- name: Seyoung Lee
+  affiliation: Sungshin Women's University
+  address:
+  - Department of Statistics
+  - 2, Bomun-ro 34da-gil, Seongbuk-gu, Seoul 02844, Republic of Korea
+- name: Miyoung Jang
+  affiliation: Sungshin Women's University
+  address:
+  - Department of Statistics
+  - 2, Bomun-ro 34da-gil, Seongbuk-gu, Seoul 02844, Republic of Korea
+- name: Dongha Kim
+  affiliation: Sungshin Women's University
+  address:
+  - School of Mathematics, Statistics and Data Science
+  - Center for Data Science
+  - 2, Bomun-ro 34da-gil, Seongbuk-gu, Seoul 02844, Republic of Korea
+- name: Kwan-Young Bak
+  affiliation: Sungshin Women's University
+  address:
+  - School of Mathematics, Statistics and Data Science
+  - Center for Data Science
+  - 2, Bomun-ro 34da-gil, Seongbuk-gu, Seoul 02844, Republic of Korea
+  email: kybak@sungshin.ac.kr
+  orcid: 0000-0002-4541-160X
+type: package
+output:
+  rjtools::rjournal_article:
+    self_contained: yes
+    toc: no
+header-includes: \usepackage{xcolor}
+bibliography: RJreferences.bib
+link-citations: yes
+editor_options:
+  markdown: +latex_macros
+date_received: '2025-12-01'
+volume: 18
+issue: 4
+slug: RJ-2026-072
+
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+options(timeout = max(600, getOption("timeout")))
+
+load_from_fastkrr_github = function(
+    data_name,
+    extension = ".RData",
+    repo = "https://raw.githubusercontent.com/Gyeong-min-Kim/FastKRR-supplementary/main/supplement_materials/"
+) {
+  url = paste0(repo, data_name, extension)
+  url = URLencode(url, reserved = FALSE)
+  tmp = tempfile(fileext = extension)
+
+  download.file(url, tmp, mode = "wb")
+  load(tmp, envir = .GlobalEnv)
+}
+
+
+# load_from_fastkrr_github = function(
+#     data_name,
+#     extension = ".RData",
+#     repo = "https://raw.githubusercontent.com/Gyeong-min-Kim/FastKRR-supplementary/main/supplement_materials/",
+#     cache_dir = "data_cache"
+# ) {
+#   dir.create(cache_dir, showWarnings = FALSE)
+#   local = file.path(cache_dir, paste0(data_name, extension))
+#   if (!file.exists(local)) {
+#     url = URLencode(paste0(repo, data_name, extension), reserved = FALSE)
+#     download.file(url, local, mode = "wb")
+#   }
+#   load(local, envir = .GlobalEnv)
+# }
+```
+
+
+
+# Introduction {#intro}
+
+Supervised learning encompasses a broad class of statistical and machine-learning methods for predicting outcomes from observed covariates. Within this paradigm, nonparametric regression plays a central role by allowing the regression function to be learned without imposing a restrictive finite-dimensional parametric form. Methods such as local polynomial regression, $k$-nearest-neighbors regression, smoothing splines, and neural networks can accommodate nonlinear and heterogeneous relationships that may be missed by simpler parametric models; see, for example, @hastie2009esl and the references therein.
+
+Kernel ridge regression (KRR) is an especially attractive nonparametric method because it combines the flexibility of kernel-based function spaces with the stability of ridge regularization. Formulated in a reproducing kernel Hilbert space (RKHS), KRR admits a simple penalized least-squares representation and a closed-form finite-dimensional solution. It is also closely related to Gaussian process regression and kriging [@Kan18]. Its statistical behavior is well understood: under suitable assumptions, KRR is consistent, attains optimal or near-optimal minimax rates over broad smoothness classes, and can adapt to the spectral and smoothness structure induced by the kernel [@bach2024learning; @bak2024effect; @bak2026minimax]. These properties, together with the fact that a model can be specified primarily through a kernel and a regularization parameter, make KRR both theoretically appealing and practically accessible.
+
+KRR and closely related kernel methods have consequently been used in a wide range of scientific applications. Examples include toxicological studies of air-pollution mixtures [@bobb2015], analyses of social vulnerability and COVID-19 mortality [@mutiso2024bayesian], computational genomics [@diao2025genomic], environmental and agricultural modeling [@ahmed2022wheat], and image analysis [@chu2011kernel]. Such applications often involve nonlinear relationships, interactions, or high-dimensional covariate structures for which flexible regression procedures are desirable.
+
+The principal computational limitation of KRR is that exact fitting requires forming and factorizing an $n\times n$ kernel matrix. A standard implementation therefore has $\mathcal{O}(n^3)$ time complexity and $\mathcal{O}(n^2)$ memory complexity, which can become prohibitive as the sample size increases. Efficient exact implementations remain valuable for small and moderately sized datasets, but larger problems generally require additional structure or approximation. Widely used approaches include the Nyström method, pivoted Cholesky decomposition, and random Fourier features [@williams2000using; @fine2001efficient; @rahimi2007random; @bach2013sharp]. Each replaces the full kernel representation with a lower-dimensional approximation, allowing the resulting linear system to be solved at substantially lower computational cost. A practical KRR implementation should therefore provide an efficient exact solver when exact computation is feasible and scalable approximation methods when it is not.
+
+Several R packages provide KRR or related kernel-based regression methods, although they differ substantially in their objectives and computational strategies. The \CRANpkg{kernlab} package [@karatzoglou2004kernlab] offers a broad collection of kernel methods, including support vector machines, kernel principal component analysis, and Gaussian process regression, together with built-in and user-defined kernels. KRR-type predictions can be obtained through its Gaussian process functionality, but the package does not expose a dedicated KRR interface combining exact estimation with multiple scalable approximations. The \pkg{KRMM} package [@R-KRMM] formulates KRR through a mixed-model representation and uses restricted maximum likelihood (REML) to select the regularization parameter. This provides an appealing alternative to grid-based cross-validation, but the package is centered on exact kernel computation and does not offer scalable kernel approximations. 
+
+The \CRANpkg{KRLS} package [@KRLS2017] implements kernel-based regularized least squares with an emphasis on interpretation, including variance–covariance estimates and derivative-based summaries of covariate effects. More recent versions also provide a Nyström approximation for larger datasets. The \CRANpkg{gKRLS} package [@R-gKRLS] generalizes KRR to accommodate non-Gaussian likelihoods and additive predictors that combine a kernel term with other components, such as linear terms, smooth terms, and random effects, through the \CRANpkg{mgcv} [@R-mgcv] framework. It additionally supports smoothing-parameter selection using criteria such as REML and scalable estimation through subsampling, Gaussian, and Bernoulli sketches; its subsampling sketch is closely related to the Nyström approximation.
+Uncertainty quantification was a central contribution of the original KRLS methodology and remains a major reason why applied researchers favor it. Such
+inferential tools are available in \CRANpkg{KRLS} and \CRANpkg{gKRLS} but are not yet
+provided by \CRANpkg{FastKRR}. We discuss plans to address this limitation in
+Section [8](#conclusion).
+
+KRR implementations are also available outside R. For example, `KernelRidge` in `scikit-learn` provides a general-purpose Python implementation [@pedregosa2011scikit], while `mlpack` provides high-performance machine-learning routines in C++ [@mlpack2018]. These libraries are useful in their respective environments, but they do not provide an R-native, dedicated KRR interface that combines an optimized exact solver, several complementary approximation methods, alternative hyperparameter-selection procedures, and integration with contemporary R machine-learning workflows.
+
+Taken together, existing software provides broad support for kernel methods, mixed-model formulations, interpretable KRLS models, and individual scalability strategies. However, the approximation methods and tuning procedures are often distributed across packages with different interfaces and modeling objectives. This fragmentation makes it difficult to compare exact and approximate KRR methods or to switch among approximation strategies while retaining a common fitting, prediction, and tuning workflow.
+
+The \CRANpkg{FastKRR} package is designed to address this gap. It focuses specifically on KRR and provides an optimized exact implementation alongside three scalable approximations—Nyström approximation, pivoted Cholesky decomposition, and random Fourier features—through a unified interface. The computationally intensive components are implemented in C++ using \CRANpkg{RcppArmadillo} [@EddelbuettelSanderson2014] and Armadillo [@sanderson2016armadillo] and support OpenMP-based parallelization when available. The package further combines these fitting methods with conventional cross-validation, sequential-testing cross-validation through \CRANpkg{CVST} [@krueger2015fast], and REML-based continuous optimization of the regularization parameter. Integration with \CRANpkg{tidymodels} [@kuhn2020tidymodels] allows the resulting models to be used in modular workflows for preprocessing, resampling, tuning, and evaluation.
+
+\medskip
+
+The main contributions of \CRANpkg{FastKRR} are as follows:
+
+1. **Unified exact and approximate KRR**: The package provides a dedicated KRR interface covering both exact estimation and three scalable approximation methods, allowing users to select an appropriate computational strategy without changing the overall modeling workflow.
+
+2. **High-performance computational backend**: Computationally intensive operations are implemented in C++ using \CRANpkg{RcppArmadillo} [@EddelbuettelSanderson2014] and Armadillo [@sanderson2016armadillo], with OpenMP support for parallel computation where available. This implementation is designed to reduce the computational cost of exact KRR as well as the construction and fitting of approximate models.
+
+3. **Multiple scalable approximation schemes**: Three approximation methods—Nyström, pivoted Cholesky decomposition, and random Fourier features—are provided for substantial speedups in large-$n$ settings.
+
+4. **Flexible hyperparameter selection**: The package supports conventional cross-validation, sequential-testing cross-validation through \CRANpkg{CVST} [@krueger2015fast], and a C++ implementation of REML-based continuous optimization, providing alternatives with different statistical and computational trade-offs.
+
+5. **Integration with \CRANpkg{tidymodels}**: \CRANpkg{FastKRR} models can be incorporated into reproducible \CRANpkg{tidymodels} [@kuhn2020tidymodels] workflows for preprocessing, resampling, tuning, performance evaluation, and comparison with other machine-learning models.
+
+The remainder of this paper is organized as follows. Section [2](#krr) reviews KRR in the RKHS framework, including the representer theorem, the closed-form estimator, an exact implementation based on Cholesky factorization, and the kernel functions supported by \CRANpkg{FastKRR}. Section [3](#approximation) presents the Nyström, pivoted Cholesky, and random Fourier feature approximations and discusses their computational properties. Section [4](#cv) describes hyperparameter selection using conventional $k$-fold cross-validation, sequential-testing cross-validation through \CRANpkg{CVST}, and REML-based continuous optimization. Section [5](#package) describes the structure and functionality of \CRANpkg{FastKRR}. It covers the main functions for model fitting, prediction, and kernel matrix approximation and presents representative usage examples. Section [6](#numerical) evaluates the computational efficiency and predictive accuracy of the implemented methods, compares them with existing R packages, and assesses the computational cost of hyperparameter selection. Section [7](#tidymodels) illustrates the integration of \CRANpkg{FastKRR} with the \CRANpkg{tidymodels} ecosystem for reproducible machine-learning pipelines. Finally, Section [8](#conclusion) summarizes the contributions of this work and outlines possible directions for future development.
+
+# Kernel ridge regression and efficient computation {#krr}
+
+## Representer theorem and closed-form solution {#representer}
+
+Let $\mathcal{X} \subset \mathbb{R}^d$ and consider a standard regression setup $y_i = f(x_i) + \varepsilon_i$, where $y_i \in \mathbb{R}$ is the response, $x_i \in \mathcal{X}$ is a $d$-dimensional covariate vector, and $\varepsilon_i$ is independent noise with mean zero and variance $\text{Var}(\varepsilon_i) = \sigma^2 < \infty$, for $i = 1, \dots, n$. Given a positive semidefinite kernel function $\mathcal{K} : \mathcal{X} \times \mathcal{X} \to \mathbb{R}$ with associated RKHS $\mathcal{H}$, the kernel-based learning task is formulated as minimizing the regularized empirical risk over $\mathcal{H}$:
+\begin{equation}
+\min_{f \in \mathcal{H}} \frac{1}{n} \sum_{i=1}^n \left( y_i - f(x_i) \right)^2 + \lambda \|f\|_{\mathcal{H}}^2,
+(\#eq:inf-prob)
+\end{equation}
+where $\lambda > 0$ is a regularization parameter controlling model complexity.
+
+By the representer theorem [@scholkopf2001generalized], the minimizer $\hat f$ of the infinite-dimensional optimization problem \@ref(eq:inf-prob) resides in the finite-dimensional span of the kernel evaluations at the observed training points, i.e., $f_\alpha(x) = \sum_{i=1}^n \alpha_i \mathcal{K}(x_i, x)$ with $\alpha = (\alpha_1, ..., \alpha_n) \in \mathbb{R}^n$. Then the problem is reduced to an $n$-dimensional optimization as follows
+$$
+\hat{\alpha} = \underset{\alpha \in \mathbb{R}^n}{\operatorname{argmin}} \, \left\{
+\frac{1}{n} \Vert{} y - K\alpha \Vert{}^2 + \lambda \alpha^\top K \alpha
+\right\},
+$$
+where $y = (y_1, \dots, y_n) \in \mathbb{R}^n$ and $K \in \mathbb{R}^{n \times n}$ is the kernel matrix with entries $K_{ij} = \mathcal{K}(x_i, x_j)$. Differentiating with respect to $\alpha$ yields the explicit closed-form solution
+$$
+\hat{\alpha} = (K + n\lambda I_n)^{-1} y.
+$$
+For a new point $z \in \mathcal{X}$, the predicted value is $\hat f(z) = f_{\hat \alpha}(z) = \mathcal{K}_z^\top \hat\alpha$, where $\mathcal{K}_z = (\mathcal{K}(x_1,z), \ldots, \mathcal{K}(x_n,z)) \in \mathbb{R}^n$. For a rigorous construction of the RKHS and complete derivation of KRR, see @berlinet2011reproducing; @scholkopf2001learning; @wainwright2019high.
+
+## Implementation based on the Cholesky decomposition {#chol}
+
+The closed-form solution of the kernel ridge regression estimator $\hat \alpha = (K + n \lambda I_n)^{-1} y$ requires solving a symmetric positive definite (SPD) system. Since $(K + n \lambda I_n)$ is an $n \times n$ SPD matrix for $\lambda > 0$, we can employ Cholesky decomposition
+
+$$
+K + n \lambda I_n = L L^\top,
+$$
+where $L \in \mathbb{R}^{n \times n}$ is a lower triangular matrix. The solution is then sequentially obtained by forward and backward substitution
+$$
+L u = y \quad \text{and} \quad L^\top \hat{\alpha} = u
+$$
+for an intermediate vector $u \in \mathbb{R}^n$.
+
+Cholesky decomposition effectively exploits the structural properties of the SPD matrix. It requires only about half the flops of standard LU decomposition ($\frac{1}{3}n^3$ vs. $\frac{2}{3}n^3$). It also saves memory since we only need to store a single triangular matrix. Furthermore, Cholesky decomposition provides excellent numerical stability for SPD systems. These advantages make it a highly practical choice for kernel ridge regression, especially when a large sample size $n$ creates a cubic-time computational bottleneck.
+
+
+
+## Supported kernels in \CRANpkg{FastKRR} {#kernels}
+
+The \CRANpkg{FastKRR} package currently supports two widely used shift-invariant kernel functions:
+\begin{equation*}
+\begin{array}{ll}
+\mathcal{K}(x, x') = \exp\!\left( - \rho \| x - x' \|^2 \right) & \text{(Gaussian)} \\[0.5em]
+\mathcal{K}(x, x') = \exp\!\left( - \rho \| x - x' \|_1 \right) & \text{(Laplace)}
+\end{array}
+\end{equation*}
+where $\| \cdot \|_1$ denotes the $\ell_1$ norm of a vector and $\rho > 0$ controls the scale or bandwidth of the kernel. These two kernels are among the most widely used choices in practice. The Gaussian kernel produces infinitely differentiable functions and is effective for modeling smooth and nonlinear relationships. The Laplace kernel with $\ell_1$ norm tends to capture localized structures and adapts well to irregular or highly variable patterns.
+
+A primary rationale for focusing on these two shift-invariant kernels is to ensure a fair and consistent evaluation across all approximation methods supported in \CRANpkg{FastKRR}. While Nyström and pivoted Cholesky methods can accept arbitrary positive definite kernels, random Fourier features (RFF) strictly require shift-invariant kernels with explicit spectral distributions.
+
+# Approximation techniques for large-scale problems {#approximation}
+
+## Nyström approximation
+
+The Nyström method [@williams2000using] provides a low-rank approximation to the kernel matrix by selecting $m \ll n$ representative (*landmark*) points. From an eigendecomposition perspective, this method can be interpreted as an approximation to Mercer’s theorem, which states that any continuous, positive definite kernel admits the expansion
+
+$$
+\mathcal{K}(x, x') = \sum_{j=1}^\infty \mu_j \phi_j(x)\phi_j(x'),
+$$
+where $\{\mu_j\}_{j=1}^\infty$ are nonnegative eigenvalues and $\{\phi_j\}_{j=1}^\infty$ form an orthonormal basis of $L^2(\mathcal{X})$. In practice, the eigenpairs of the kernel matrix $K$ cannot be computed exactly for large $n$, but the Nyström method approximates the leading $m$ eigenpairs using only the landmark submatrix $W \in \mathbb{R}^{m \times m}$.
+
+Let $W = U_m \Lambda_m U_m^\top$ be its eigendecomposition with eigenvalues $\lambda^{(m)}_j$ and eigenvectors $[U_m]_{:,j}$. Then the approximate eigenfunctions are constructed as
+
+$$
+\hat{\phi}_j(\cdot) = \tfrac{\sqrt{m}}{\lambda^{(m)}_j} \sum_{i=1}^m \mathcal{K}(z_i, \cdot)\,[U_m]_{i,j},
+\qquad j=1,\ldots,m,
+$$
+and the corresponding approximate eigenvalues are scaled as
+
+$$
+\hat{\mu}_j = \tfrac{n}{m}\,\lambda^{(m)}_j.
+$$
+These $\{\hat{\mu}_j, \hat{\phi}_j\}_{j=1}^m$ provide finite-dimensional surrogates of the true spectral decomposition, and inserting them into Mercer’s expansion gives an approximate kernel operator
+
+$$
+\mathcal{K}(x,x') \approx \frac{1}{n}\sum_{j=1}^m \hat{\mu}_j \hat{\phi}_j(x)\hat{\phi}_j(x').
+$$
+
+To connect with the matrix form, define $v_j = (\hat{\phi}_j(x_1)/\sqrt{n}, \ldots, \hat{\phi}_j(x_n)/\sqrt{n}) \in \mathbb{R}^n$ and let
+
+$$
+R = [ \sqrt{\hat{\mu}_1} v_1, \ldots, \sqrt{\hat{\mu}_m} v_m ] \in \mathbb{R}^{n \times m}.
+$$
+Then one recovers the factorization $K \approx R R^\top$, showing that the Nyström method yields a spectral approximation consistent with both the functional and matrix views.
+
+Storing the $n \times m$ factor $R$ requires $\mathcal{O}(nm)$ memory, compared with $\mathcal{O}(n^2)$ for the full kernel matrix. The solution $\hat \alpha = (K + n\lambda I_n)^{-1} y$ can then be approximated via the Sherman–Morrison–Woodbury identity as
+
+$$
+\tilde \alpha = \tfrac{1}{n\lambda}\Big(y - R(R^\top R + n\lambda I_m)^{-1} R^\top y \Big),
+$$
+requiring only the inversion of an $m \times m$ system.
+For a new data point $z \in \mathbb{R}^d$, the Nyström approximation yields the predicted value
+
+$$
+\tilde f^{\text{nyström}}(z) = \mathcal{K}_z^\top \tilde \alpha,
+$$
+where $\mathcal{K}_z = (\mathcal{K}(x_1,z),\ldots,\mathcal{K}(x_n,z)) \in \mathbb{R}^n$.
+
+In terms of computational efficiency, the Nyström method requires $\mathcal{O}(nm)$
+operations for $R^\top y$, $\mathcal{O}(nm^2)$ for $R^\top R$, $\mathcal{O}(m^3)$ for
+the inverse of $R^\top R + n\lambda I_m$, $\mathcal{O}(m^2)$ for its product with
+$R^\top y$, and $\mathcal{O}(nm)$ for recovering $\tilde\alpha$, giving a total
+complexity of $\mathcal{O}(nm^2 + m^3)$. This is substantially lower than the
+$\mathcal{O}(n^3)$ cost of the exact solution when $m \ll n$, and the memory
+requirement decreases from $\mathcal{O}(n^2)$ to $\mathcal{O}(nm)$, making the
+method attractive for large-scale kernel ridge regression.
+
+
+
+## Pivoted Cholesky decomposition
+The pivoted Cholesky decomposition [@harbrecht2012pchol] provides a low-rank approximation to an SPD matrix by iteratively selecting pivots. By selecting the largest diagonal element as the pivot at each step, this method achieves several advantages. First, the approximation error is rigorously controlled. We can measure and bound this error using the trace norm of the matrix. Second, the algorithm is extremely cheap and easy to implement, avoiding dense matrix operations. Finally, the method is highly efficient with data. To compute the approximation, we do not need to calculate or look at the entire matrix. We only need to compute the diagonal entries and the specific columns selected during the process.
+
+More precisely, the pivoted Cholesky decomposition is an iterative algorithm that proceeds as follows. At the first step, an SPD matrix $A$ is permuted so that the selected largest diagonal pivot $a > 0$ occupies the leading position. For notational simplicity, we denote the permuted matrix again by $A$ and partition it as
+
+$$
+A = \begin{bmatrix} a & b^\top \\ b & C \end{bmatrix}, \quad a > 0.
+$$
+Here, one can write
+$$
+A = \ell \ell^\top +
+\begin{bmatrix} 0 & \textbf{0}^\top \\ \textbf{0} & S \end{bmatrix},
+\qquad
+\ell=\begin{bmatrix}\sqrt{a}\\ b/\sqrt{a}\end{bmatrix},
+\quad
+S = C - \tfrac{1}{a}bb^\top.
+$$
+The remaining block $S$ represents the residual error matrix. According to the theory of the Schur complement, if $A$ is SPD, then $S$ is also an SPD matrix. This mathematical property guarantees that we can safely perform the rank-one $\ell \ell^\top$ subtraction without ruining the matrix structure.
+
+To proceed, the algorithm applies this exact process to the residual matrix recursively. In each step, we extract a new column vector $\ell_j$ from the previous residual. After completing $j$ iterations, we can express the original matrix $A$ as the sum of these rank-one updates plus the remaining residual $S_j$
+$$
+A = \sum_{i=1}^{j} \ell_i \ell_i^\top +
+\begin{bmatrix} \textbf{0}_{j \times j} & \textbf{0}^\top \\ \textbf{0} & S_j \end{bmatrix}.
+$$
+Here, the diagonal entries of $S_j$ represent the remaining variances. For a tolerance $\epsilon$, the algorithm uses a residual-trace stopping criterion
+and stops at the first $j$ such that
+$$
+\text{trace}(S_j) \leq \epsilon.
+$$
+In \CRANpkg{FastKRR}, the argument `m` specifies a maximum number of pivots,
+and the algorithm stops earlier if this maximum is reached first. In the formulas below, $m$ denotes the number of pivots actually retained. This process delivers a computationally efficient greedy low-rank approximation $A \approx L_m L_m^\top$, where the columns of the matrix $L_m \in \mathbb{R}^{n \times m}$ consist of the accumulated vectors $\ell_1, \dots, \ell_m$.
+
+In kernel ridge regression, the approximate coefficient vector is obtained by applying the Sherman--Morrison--Woodbury identity to the factorization $K \approx L_mL_m^\top$
+$$
+\tilde \alpha = \tfrac{1}{n\lambda}\Big(y - L_m(L_m^\top L_m + n\lambda I_m)^{-1} L_m^\top y \Big),
+$$
+which only requires the inversion of an $m \times m$ system. For a new data point $z \in \mathbb{R}^d$, the predicted value is then
+$$
+\tilde f^{\text{pchol}}(z) = \mathcal{K}_z^\top \tilde \alpha,
+$$
+where $\mathcal{K}_z = (\mathcal{K}(x_1,z),\ldots,\mathcal{K}(x_n,z)) \in \mathbb{R}^n$.
+
+In terms of computational efficiency, constructing $L_m$ requires $\mathcal{O}(nm)$ kernel evaluations to form the pivot columns and $\mathcal{O}(nm^2)$ operations for the cumulative rank-one updates across $m$ steps. The subsequent Woodbury step requires $\mathcal{O}(nm)$ operations for $L_m^\top y$, $\mathcal{O}(nm^2)$ for $L_m^\top L_m$, $\mathcal{O}(m^3)$ for the inverse of $L_m^\top L_m + n\lambda I_m$, $\mathcal{O}(m^2)$ for its product with $L_m^\top y$, and $\mathcal{O}(nm)$ for recovering $\tilde\alpha$. The total complexity is therefore $\mathcal{O}(nm^2 + m^3)$, and the memory requirement decreases from $\mathcal{O}(n^2)$ to $\mathcal{O}(nm)$. Thus, like the Nyström approximation, pivoted Cholesky provides a scalable alternative to the exact $\mathcal{O}(n^3)$ factorization, with the advantage of adaptively chosen pivots. Selecting the largest residual diagonal at each step allows the factorization to reach the prescribed tolerance before it uses all the available pivots, depending on the kernel matrix. However, a key limitation of this method is its sequential nature. Since each pivot selection depends on the residual of the previous step, the pivoted Cholesky decomposition cannot be easily parallelized, unlike the Nyström or RFF methods, which benefit from multi-threaded execution.
+
+
+
+## Random Fourier features
+
+Random Fourier features (RFF) [@rahimi2007random] approximate shift-invariant kernels without explicitly forming $K$. By Bochner's theorem, any continuous, shift-invariant, positive definite kernel $\mathcal{K}(x, x') = \varphi(x - x')$ has the Fourier representation
+\[
+\mathcal{K}(x, x') = \int_{\mathbb{R}^d} e^{i\omega^\top(x-x')}\, d\mu(\omega),
+\]
+where $\mu$ is a nonnegative measure with density $p(\omega)$. Thus
+\[
+\mathcal{K}(x, x') = \mathbb{E}_{\omega \sim p}\!\left[ e^{i\omega^\top x} e^{-i\omega^\top x'} \right].
+\]
+Introducing a random phase $b_j \sim \mathrm{Unif}[0, 2\pi]$ and taking the real part yields
+\[
+\mathcal{K}(x, x') = \mathbb{E}_{\omega,b} \left[ 2 \cos(\omega^\top x + b)\,\cos(\omega^\top x' + b) \right].
+\]
+The spectral density $p(\omega)$ depends on the kernel. For the Gaussian kernel, $\omega \sim \mathcal{N}(0, 2\rho I_d)$. For the Laplace kernel, the components of $\omega$ are i.i.d.\ $\mathrm{Cauchy}(0, \rho)$. In practice, the expectation is approximated by an average over $m$ random draws $\{(\omega_j,b_j)\}_{j=1}^m$, leading to
+$$
+\mathcal{K}(x, x') \approx \tilde{\mathcal{K}} (x, x') \equiv \frac{1}{m} \sum_{j=1}^m 2 \cos(\omega_j^\top x + b_j)\cos(\omega_j^\top x' + b_j).
+$$
+
+We define the random feature matrix and the $j$th random feature, respectively, as
+$$
+Z = \left[ \begin{matrix}
+z_1(x_1) & \cdots & z_m(x_1) \\
+\vdots & \ddots & \vdots \\
+z_1(x_n) & \cdots & z_m(x_n)
+\end{matrix}\right] \in \mathbb{R}^{n\times m}
+\quad \text{and} \quad
+z_j(x) = \sqrt{\frac{2}{m}} \cos(\omega_j^\top x + b_j), \quad j=1,\dots,m.
+$$
+Then $K \approx Z Z^\top$. For kernel ridge regression, the coefficient vector is computed as
+$$
+\tilde{\beta} = (Z^\top Z + n \lambda I_m)^{-1} Z^\top y.
+$$
+Here, $\beta$ denotes the coefficient vector associated with the explicit feature map $z(\cdot)$, while $\alpha$ denotes the coefficient vector associated with the kernel function at the training points, as used in the exact, Nyström, and pivoted Cholesky methods.
+We have
+$$
+\hat f (x)
+= \sum_{i = 1}^n \hat \alpha_i \mathcal{K} (x_i, x)
+\approx  \sum_{i = 1}^n \hat \alpha_i \tilde{\mathcal{K}} (x_i, x)
+\approx z(x)^\top \tilde{\beta},
+$$
+where $z(t) = (z_1(t),\ldots, z_m(t))^\top \in \mathbb{R}^m$. For a new data point $t \in \mathbb{R}^d$, the predicted value is
+\[
+\tilde f^{\text{rff}}(t) = z(t)^\top \tilde{\beta}.
+\]
+
+In terms of computational efficiency, constructing $Z$ requires $\mathcal{O}(nmd)$
+operations. The subsequent fit requires $\mathcal{O}(nm)$ operations for
+$Z^\top y$, $\mathcal{O}(nm^2)$ for $Z^\top Z$, $\mathcal{O}(m^3)$ for the inverse of
+$Z^\top Z + n\lambda I_m$, and $\mathcal{O}(m^2)$ for its product with $Z^\top y$,
+giving a total complexity of $\mathcal{O}(nm^2 + m^3)$ for fixed $d$. Unlike the
+Nyström and pivoted Cholesky methods, RFF requires no kernel evaluations, which makes
+it particularly effective when evaluating $\mathcal{K}$ is costly.
+
+## Practical considerations for choosing an approximation method {#practical}
+
+Although all three approximation methods reduce the computational and memory costs of kernel ridge regression, no single method uniformly dominates the others. Their relative performance depends on the sample size and the input dimension. It also depends on the effective rank of the kernel matrix, the kernel and its scale parameter, the approximation rank or tolerance, and the available computational resources.
+
+- **Nyström approximation**: The Nyström method constructs a fixed-rank
+  representation from a subset of landmark points. It is a natural choice 
+  when the eigenvalues of the kernel matrix decay rapidly, so that a moderate 
+  rank $m$ captures most of its spectrum. Its computational cost and memory
+  usage are predictable once $m$ is specified, and its main matrix
+  operations can benefit from parallel computation. Its accuracy, however,
+  depends on both the approximation rank and the selection of landmark
+  points.
+
+- **Pivoted Cholesky decomposition**: Pivoted Cholesky constructs the
+  approximation sequentially by selecting informative pivot columns. The argument `m` sets the maximum number of pivots, and the algorithm stops earlier if the residual trace reaches the tolerance $\epsilon$. Its principal computational
+  limitation is that pivot selection and residual updating are sequential.
+  It therefore offers fewer opportunities for parallel acceleration than the
+  Nyström method or RFF.
+
+- **Random Fourier features**: RFF replaces a shift-invariant kernel with an
+  explicit randomized feature map and therefore requires no kernel
+  evaluations. It is particularly attractive when $n$ is large and kernel
+  computation is the main computational bottleneck. Because the
+  features are drawn independently of the data, a relatively large number of
+  features may be needed to achieve a desired level of predictive accuracy.
+  RFF is therefore generally most useful when computational speed and
+  scalability take priority over a highly accurate low-rank reconstruction
+  of the kernel matrix.
+
+These properties suggest the following practical workflow. When exact
+computation is feasible, it remains the preferred baseline because it avoids
+approximation error. When exact computation becomes costly but the kernel
+matrix is well approximated by a matrix of moderate rank, Nyström and
+pivoted Cholesky provide natural intermediate options. Nyström is preferable
+when a fixed computational budget and parallel execution are important,
+whereas pivoted Cholesky is useful when a suitable rank is not known in
+advance. For substantially larger problems, particularly when kernel
+evaluations dominate the computational cost, RFF provides an attractive
+alternative for the supported shift-invariant kernels.
+
+These recommendations are intended as general guidance rather than as
+universal sample-size thresholds. In practice, the most suitable method depends on the data. Users can fit several methods, compare their predictive performance on validation data, and repeat the comparison for a few values of $m$. For pivoted Cholesky, varying the tolerance $\epsilon$ is also informative.
+
+The numerical study in Section [6](#numerical) focuses on relatively large settings,
+with $n \in \{5000, 10000\}$ and $d \in \{3, 5, 7\}$. In these experiments
+(Table \@ref(tab:comparison-time-prediction)), Nyström and pivoted Cholesky achieved
+predictive accuracy close to that of exact KRR when $d = 3$. With the default
+approximation settings, however, they became less accurate as $d$ increased. RFF had
+the shortest computation time in all settings and achieved lower MSE than Nyström
+and pivoted Cholesky when $d = 5$ and $7$. The results therefore support the use of
+RFF for the large and higher-dimensional settings examined here. They do not,
+however, cover small or moderately sized datasets.
+
+
+
+
+
+# Model selection through hyperparameter tuning {#cv}
+
+## Exact cross-validation in kernel ridge regression
+Model performance is typically evaluated by splitting the data into training,
+validation, and test sets. The training set is used for model learning, and the
+validation set is used for hyperparameter tuning. The test set is not involved in
+training or tuning and is used to assess the performance of the selected model.
+For hyperparameter tuning, cross-validation (CV) does not rely on a single static
+split of the data. Instead, it partitions the data available for tuning into
+training and validation sets and cyclically rotates their roles, so that every
+observation serves in both roles across different partitions. As a result, each
+candidate value of the hyperparameter is evaluated on several different splits
+rather than on a single one, and all observations used for tuning contribute to
+both fitting and validation.
+
+In particular, $k$-fold CV is a method in which the data are partitioned into $k$ folds, and CV is performed in each iteration. In every iteration, one fold is used as the validation dataset, while the remaining $k - 1$ folds serve as the training dataset for model fitting. This procedure is repeated $k$ times, and the final performance is estimated by averaging the results obtained from all folds.
+
+In \CRANpkg{FastKRR}, the regularization parameter $\lambda$ is tuned for a fixed
+kernel scale $\rho$ (see Section [Regularization parameter selection](#cv-methods)).
+This tuning is typically performed by a grid search. However, an exhaustive grid
+search can be computationally expensive, particularly when the sample size $n$ is
+large. In addition to standard $k$-fold CV, \CRANpkg{FastKRR} therefore offers two
+more efficient alternatives. The first is the sequential testing strategy provided
+by the \CRANpkg{CVST} package, described in Section
+[Sequential testing for efficient hyperparameter tuning](#seq). The second is a REML approach, described in Section [Restricted maximum likelihood selection](#reml), which selects $\lambda$ directly without refitting the model across CV folds.
+
+
+## Sequential testing for efficient hyperparameter tuning {#seq}
+
+To reduce the computational burden of hyperparameter search, \CRANpkg{FastKRR}
+calls `CVST::fastCV()`, which implements the sequential testing procedure of
+@krueger2015fast. The candidate configurations are the values of $\lambda$ in
+the specified grid.
+
+1. **Progressive training set expansion.**
+   At each stage, the active candidates are fitted on a larger training subset
+   and evaluated on the remaining observations. With $S$ planned stages and
+   no separate validation set, the training size at stage $s$ is approximately
+   $sn/(S+1)$.
+
+2. **Top vs. flop classification.**
+   For regression, the active candidates are ordered by increasing mean squared
+   validation error. Starting with the two best candidates, the procedure applies
+   a Friedman test to successively larger groups, with a Bonferroni correction.
+   At the first rejection, the candidates preceding the last addition form the
+   top group. If no test rejects, all active candidates belong to the top group.
+
+3. **Flop elimination.**
+   For each candidate, a sequential probability ratio test tracks the number of
+   stages at which it belongs to the top group. The candidate is eliminated if
+   its cumulative count reaches or falls below the lower decision boundary.
+
+4. **Early stopping.**
+   The procedure can stop early if Cochran's $Q$ test detects no difference
+   among the remaining candidates' top-group indicators over the most recent
+   $\omega$ stages.
+
+5. **Final selection.**
+   Among the remaining candidates, the procedure selects the one with the
+   lowest mean rank in validation error over the final $\omega$ stages.
+
+Compared with standard $k$-fold CV, this procedure can reduce computation time while achieving comparable predictive accuracy (see Section [Model selection efficiency](#cv-study)).
+
+
+## Restricted maximum likelihood selection {#reml}
+
+As an alternative to CV-based tuning, \CRANpkg{FastKRR} also supports selecting
+$\lambda$ by restricted maximum likelihood (REML). This follows the approach of the
+\pkg{KRMM} package, which recasts kernel ridge regression as a mixed model. Let
+$W = K + n\lambda I_n$. The REML criterion is then
+$$
+h(\lambda) = \frac{n}{2} \log \left( \frac{y^\top W^{-1} y}{n} \right) + \frac{1}{2} \log |W|,
+$$
+and $\lambda$ is selected as $\hat\lambda_{\text{REML}} = \operatorname{argmin}_{\lambda > 0} h(\lambda)$.
+We minimize $h$ on the log scale $t = \log \lambda$ using the Newton--Raphson method
+with a backtracking line search. In practice, this procedure converges within a
+small number of iterations.
+
+
+Evaluating $h(\lambda)$ directly would require factorizing $W$ at every iteration
+at a cost of $\mathcal{O}(n^3)$. \CRANpkg{FastKRR} avoids this by computing a single
+eigendecomposition before the Newton iterations begin. For the exact method, it
+decomposes $K$. For the low-rank approximations $K \approx FF^\top$, it decomposes
+the $m \times m$ matrix $F^\top F$, where $F$ is $R$, $L_m$, or $Z$. Each subsequent
+evaluation of $h$ and its derivatives then reduces to inexpensive sums over the
+eigenvalues.
+
+\CRANpkg{FastKRR} implements this REML procedure in C++ with \CRANpkg{RcppArmadillo}.
+It can be used to select $\lambda$ for all four kernel computation strategies (exact,
+Nyström, pivoted Cholesky, and RFF). CV and REML differ in their tuning criterion rather than in their goal. The CV procedures use validation errors to compare candidate values of $\lambda$. REML instead selects $\lambda$ by maximizing the restricted marginal likelihood. In the Gaussian setting considered here, this amounts to maximizing the marginal likelihood over the smoothing parameter [@wood2017generalized]. REML is a well-studied procedure with close connections to cross-validation [@wood2011fast]. Because the criterion is optimized on the log scale $t = \log\lambda$, a wide search interval, such as the default $[10^{-11}, 10^{-1}]$, can be used without careful tuning. Users can therefore choose between a prediction-error criterion evaluated over an explicit grid and a likelihood-based criterion optimized continuously.
+
+
+# Structure and functionality of the \CRANpkg{FastKRR} package {#package}
+This section introduces the main functions and the computational workflow of the \CRANpkg{FastKRR} package. Our package offers `fastkrr()` and `predict()` as the main functions for model fitting and response prediction. The `fastkrr()` function returns a fitted model as an S3 object of class `krr`. To support subsequent analysis, we implement several S3 methods for generic functions including `plot()`, `error()`, `summary()`, and `param()`. We also provide `make_kernel()` and `approx_kernel()`, which can be utilized for independent kernel-based computations. Following the introduction of these user-facing functions, we describe the multi-threaded parallel execution implemented in the package, as well as the hyperparameter selection processes using exact cross-validation, fast sequential-testing cross-validation, and the restricted maximum likelihood method.
+
+To demonstrate the practical usage of these functions, we introduce a synthetic dataset. This dataset serves as a running example throughout this section. We generate the training and test data using a nonlinear sine wave function with added Gaussian noise. The following code chunk illustrates the data generation process. We simulate $1{,}000$ training observations and $1{,}200$ new observations for prediction. We set a fixed seed to ensure the reproducibility of all numerical results.
+
+
+```{r echo = TRUE}
+library(FastKRR)
+
+set.seed(1)
+n = 1000 ; d = 1
+
+X = matrix(runif(n*d, 0, 1), nrow = n, ncol = d)
+y = as.vector(sin(2*pi*X^3) + rnorm(n, 0, 0.3))
+data = data.frame(X = X, y = y)
+
+X_new = matrix(seq(0, 1, length.out = 1200), ncol = 1)
+y_new = as.vector(sin(2*pi*X_new^3) + rnorm(1200, 0, 0.3))
+data_new = data.frame(X = X_new, y = y_new)
+```
+
+## Main functions {#main}
+`fastkrr()` fits kernel ridge regression models using either exact kernel computation or one of the three scalable low-rank kernel approximations. To facilitate customized configurations, `fastkrr()` accepts several key arguments. These options and their default behaviors are summarized in Table \@ref(tab:fastkrr-opts). `data` and `response` specify the training dataset and the target variable. `na.rm` is a logical value specifying whether to remove rows with missing values from the training data. The user can choose the kernel function via the `kernel` argument. This argument supports both `"gaussian"` and `"laplace"` kernels. The `rho` parameter controls the kernel bandwidth, with a default value of `1`; see Section [Regularization parameter selection](#cv-methods) for guidance on choosing `rho`. `opt` determines the computation method. By default, the function uses the `"exact"` method. For large datasets, users can select a low-rank approximation. Available approximation methods are `"nystrom"`, `"pivoted"`, and `"rff"`.
+
+The `m` argument specifies the target rank for Nyström, the number of random features for RFF, and the maximum number of pivots for pivoted Cholesky. Our default is motivated by
+\CRANpkg{gKRLS}, which sets this rank as a function of the sample size, typically
+proportional to $n^{1/3}$. Building on this idea, we use a heuristic default that
+also accounts for the data dimension $d$, as given in Table \@ref(tab:fastkrr-opts).
+Because a suitable rank depends on the structure of the data, users can override
+this default by specifying `m` explicitly. `eps` is the tolerance parameter for the pivoted Cholesky method. Our implementation follows the stopping criterion proposed by @harbrecht2012pchol. The default tolerance is $10^{-6}$ for the Gaussian kernel and $10^{-4}$ for the Laplace kernel. In version 0.2.2, the tuning step uses the specified tolerance, while the final pivoted Cholesky fit uses $10^{-6}$.
+
+`n_threads` controls the number of parallel threads, implemented in C++ via OpenMP and applied selectively—only when `opt %in% c("nystrom", "rff")`, or when using `kernel="laplace"`. It defaults to 1, so computations run on a single thread unless the user explicitly requests more. Thread-capping rules are discussed in Section [Parallel computation support](#Parallel-computation-support).
+
+`lambda` is the regularization penalty. If `lambda` is not provided, the package automatically searches within $[10^{-11}, 10^{-1}]$. For CV-based methods, it evaluates a default grid of 100 log-spaced values. The optimal penalty is determined by `selection_method`, where `"exactCV"` (default) performs full cross-validation over the candidate grid, and `"fastCV"` adopts the sequential testing method from the \CRANpkg{CVST} package to prune poor candidates early for acceleration. Alternatively, `"REML"` uses continuous optimization via restricted maximum likelihood directly within $[10^{-11}, 10^{-1}]$, starting from its midpoint without a grid search. For practical examples of user-defined grids and fixed tuning, see Section [Regularization parameter selection](#cv-methods).
+
+```{r fastkrr-opts}
+library(knitr)
+library(kableExtra)
+
+caption_args = if (knitr::is_html_output()) "Key arguments and options of the `fastkrr()` function." else "Key arguments and options of the \\texttt{fastkrr()} function."
+if(knitr::is_html_output()){
+  data.frame(
+    Argument = c("`data`", "`response`", "`na.rm`", "`kernel`", "`rho`", "`opt`", "`m`",
+                 "`eps`", "`n_threads`", "`lambda`", "`selection_method`"),
+    Default = c("--", "--", "`FALSE`", "`\"gaussian\"`", "$\\scriptstyle 1$", "`\"exact\"`",
+                "$\\scriptstyle \\lceil n^{1/2} \\cdot \\log(d + 5) \\rceil$",
+                "$\\scriptscriptstyle 10^{-6}$ or $\\scriptscriptstyle 10^{-4}$",
+                "`1`",
+                "$\\scriptscriptstyle [10^{-11}, 10^{-1}]$",
+                "`\"exactCV\"`"),
+    Description = c(
+      "A data frame containing covariates and the response variable.",
+      "The column name of the response variable in `data`.",
+      "A logical value indicating whether to remove rows with missing values
+      before fitting.",
+      "The kernel type supporting `\"gaussian\"` or `\"laplace\"`.",
+      "Scaling parameter $\\rho > 0$ for the kernel bandwidth.",
+      "Estimation method: `\"exact\"`, `\"nystrom\"`, `\"pivoted\"`,
+      or `\"rff\"`.",
+      "Target rank for Nyström, number of random features for RFF, or maximum number of pivots for pivoted Cholesky.",
+      "Tolerance for `opt=\"pivoted\"`. Defaults to $10^{-6}$ for Gaussian,
+      $10^{-4}$ for Laplace kernel.",
+      "The number of CPU threads for parallel computation. Defaults to 1 (single-threaded).",
+      "Regularization parameter $\\lambda > 0$. If `NULL`, uses a 100 log-spaced grid in
+      $\\scriptscriptstyle [10^{-11}, 10^{-1}]$ for CV, or optimizes within
+      $\\scriptscriptstyle [10^{-11}, 10^{-1}]$ starting from its midpoint on the log scale for REML.",
+      "Tuning strategy including `\"exactCV\"`, `\"fastCV\"`, or `\"REML\"`."
+    ), check.names = FALSE) %>%
+    knitr::kable(format = "html", caption = caption_args, escape = FALSE, align = "lcl")
+}else{
+  data.frame(
+    Argument = c("\\texttt{data}", "\\texttt{response}", "\\texttt{na.rm}",
+                 "\\texttt{kernel}", "\\texttt{rho}",
+                 "\\texttt{opt}", "\\texttt{m}", "\\texttt{eps}", "\\texttt{n\\_threads}",
+                 "\\texttt{lambda}", "\\texttt{selection\\_method}"),
+    Default = c("-", "-", "\\texttt{FALSE}", "\\texttt{\"gaussian\"}",
+                "$\\scriptstyle 1$", "\\texttt{\"exact\"}",
+            "$\\scriptscriptstyle \\lceil n^{1/2} \\cdot \\log(d + 5) \\rceil$",
+            "$\\scriptscriptstyle 10^{-6}$ or $\\scriptscriptstyle 10^{-4}$",
+            "\\texttt{1}",
+            "$\\scriptscriptstyle [10^{-11}, 10^{-1}]$",
+             "\\texttt{\"exactCV\"}"),
+    Description = c(
+      "A data frame containing covariates and the response variable.",
+      "The column name of the response variable in \\texttt{data}.",
+      "A logical value indicating whether to remove rows with missing values
+      before fitting.",
+      "The kernel type supporting \\texttt{\"gaussian\"} or \\texttt{\"laplace\"}.",
+      "Scaling parameter $\\rho > 0$ for the kernel bandwidth.",
+      "Estimation method: \\texttt{\"exact\"}, \\texttt{\"nystrom\"},
+      \\texttt{\"pivoted\"}, or
+      \\texttt{\"rff\"}.",
+      "Target rank for Nyström, number of random features for RFF, or maximum number of pivots for pivoted Cholesky.",
+      "Tolerance for \\texttt{opt=\"pivoted\"}. Defaults to $10^{-6}$ for Gaussian,
+      $10^{-4}$ for Laplace kernel.",
+      "The number of CPU threads for parallel computation. Defaults to 1 (single-threaded).",
+      "Regularization parameter $\\lambda > 0$. If \\texttt{NULL}, uses a 100 log-spaced grid in
+      $\\scriptscriptstyle [10^{-11}, 10^{-1}]$ for CV, or optimizes within
+      $\\scriptscriptstyle [10^{-11}, 10^{-1}]$ starting from its midpoint on the log scale for REML.",
+      "Tuning strategy including \\texttt{\"exactCV\"}, \\texttt{\"fastCV\"}, or \\texttt{\"REML\"}."
+    ), check.names = FALSE) %>%
+    knitr::kable(format = "latex", booktabs = TRUE,
+                 caption = caption_args, escape = FALSE, align = "lcl") %>%
+    kable_styling(latex_options = c("hold_position"), font_size = 8) %>%
+    column_spec(1, width = "2.5cm") %>%
+    column_spec(2, width = "1.5cm") %>%
+    column_spec(3, width = "8.5cm")
+}
+```
+
+Once the model is fitted using `fastkrr()`, users can generate predictions for new observations. The package provides a generic `predict()` function for this purpose. `predict()` accepts the fitted model object and a new dataset. The function maps the new covariates to the estimated kernel space to produce predicted responses. If the new dataset is omitted, the function returns the fitted values of the training data.
+
+The package provides several S3 methods to inspect and diagnose a fitted `krr` object. The `error()` function computes the mean squared error between the observed and fitted responses. If users supply a new dataset via `data_new`, the function returns the prediction mean squared error on that new data instead. `param()` displays the hyperparameters used during the model fitting. This includes parameters such as `rho`, `lambda`, `m`, and `eps`. This function is useful when the default or automatically selected parameters are not visible from the original function call. `summary()` reports the model call and the first few estimated coefficients. Finally, the built-in `plot()` method directly visualizes the fitted regression curve for univariate inputs and returns a customizable \CRANpkg{ggplot2} object. For multivariate inputs, the method does not automatically select representative values for the remaining covariates. Users can instead construct an evaluation grid, fix the other covariates at values of their choice, such as their means or medians, and use `predict()` to produce a customized visualization. The code below illustrates a typical workflow that fits a model and applies each of these methods in turn.
+
+```{r echo = TRUE, eval=FALSE}
+fit_exact = fastkrr(data = data, response = "y", kernel = "gaussian",
+                    opt = "exact", selection_method = "exactCV")
+fitted_exact = predict(fit_exact)
+pred_exact = predict(fit_exact, newdata = X_new)
+
+error(fit_exact)
+error(fit_exact, data_new = data_new)
+
+param(fit_exact)
+summary(fit_exact)
+plot(fit_exact)
+```
+
+Users can visually examine the model by calling `plot(fit_exact)`. This generates a fitted curve equivalent to Panel (a) of Figure \@ref(fig:comp-approx), which displays the exact KRR solution. Following the exact KRR workflow, users can easily apply the three low-rank approximation methods discussed in Section [3](#approximation). The following code chunk demonstrates how to fit the model using the Nyström, pivoted Cholesky, and random Fourier features approximations, which correspond to Panels (b)–(d) of Figure \@ref(fig:comp-approx), respectively.
+
+```{r echo = TRUE, eval=FALSE}
+fit_nystrom = fastkrr(data = data, response = "y", kernel = "gaussian", opt = "nystrom")
+fit_pivoted = fastkrr(data = data, response = "y", kernel = "gaussian", opt = "pivoted")
+fit_rff = fastkrr(data = data, response = "y", kernel = "gaussian", opt = "rff")
+```
+
+The returned model object retains common components such as `coefficients`, `fitted.values`, and input data. However, the internal structures differ significantly depending on the selected `opt` value. For `opt="exact"`, this object contains `K` and `chol_factor`. These components store $K$ and the lower Cholesky factor of $K + n\lambda I_n$, respectively. For `"nystrom"` and `"pivoted"`, both objects replace the full kernel components with `m` and `approx_factor`. This factor contains the low-rank matrix. The pivoted Cholesky object also records the requested tolerance in `eps` and the number of retained pivots in `m`. For `opt="rff"`, this object includes random parameters `W` and `b` in addition to `m` and `approx_factor`. They are required to map new test observations into the random feature space during prediction.
+
+
+
+
+
+
+## Utility functions for kernel computations
+The \CRANpkg{FastKRR} package provides auxiliary functions for user-level kernel operations. These are designed for scenarios where users need to construct kernel matrices or compute low-rank approximations independently of the model fitting pipeline.
+
+`make_kernel()` constructs a full kernel matrix $K \in \mathbb{R}^{n' \times n}$ between two design matrices $X \in \mathbb{R}^{n \times d}$ and $X' \in \mathbb{R}^{n' \times d}$. The function supports both `"gaussian"` and `"laplace"` kernels. It utilizes a compiled C++ backend via \CRANpkg{RcppArmadillo} to accelerate calculations. For the Laplace kernel, the computation is automatically parallelized when multi-threading is enabled. The function returns the $n' \times n$ computed kernel matrix. It accepts the following arguments:
+
+* `X`: The primary design matrix.
+
+* `X_new`: An optional second design matrix. If omitted, $X' = X$ and a symmetric $n \times n$ matrix is computed.
+
+* `kernel`: The kernel type, supporting either `"gaussian"` or `"laplace"`.
+
+* `rho`: The positive kernel width parameter $\rho > 0$.
+
+* `n_threads`: The number of parallel threads. This option is activated only when using the `"laplace"` kernel. Its default behavior and thread-capping rules are identical to those of `fastkrr()`, as described in Table \@ref(tab:fastkrr-opts).
+
+```{r echo = TRUE, eval=FALSE}
+K = make_kernel(X, kernel = "gaussian", rho = 2)
+K_pred = make_kernel(X, X_new, kernel = "gaussian", rho = 2)
+
+
+K = make_kernel(X, kernel = "laplace", rho = 2, n_threads = 4)
+K_pred = make_kernel(X, X_new, kernel = "laplace", rho = 2, n_threads = 4)
+```
+
+
+`approx_kernel()` computes a low-rank kernel approximation $\tilde{K} \in \mathbb{R}^{n \times n}$. It accepts the following arguments:
+
+* `X`: The design matrix.
+
+* `opt`: The low-rank approximation method, which must be `"nystrom"`, `"pivoted"`, or `"rff"`.
+
+* `kernel`: The kernel function type.
+
+* `m`: The target rank for Nyström, the number of random features for RFF, or the maximum number of pivots for pivoted Cholesky.
+
+* `rho`: The scaling parameter of the kernel.
+
+* `eps`: The tolerance parameter used only when `opt = "pivoted"`.
+
+* `W` and `b`: User-supplied random frequency matrix and phase vector for `"rff"`.
+
+* `n_threads`: The number of parallel threads. This option is activated only when `opt` is `"nystrom"` or `"rff"`, or when the `"laplace"` kernel is used. Its thread-allocation and capping rules are identical to those of `fastkrr()`, as described in Table \@ref(tab:fastkrr-opts).
+
+The following code chunk demonstrates how to utilize this utility function directly on the simulated data.
+
+```{r echo=TRUE, eval = FALSE}
+K_nystrom = approx_kernel(X = X, rho = 1, opt = "nystrom", n_threads = 4)
+K_pchol = approx_kernel(X = X, rho = 1, opt = "pivoted")
+K_rff = approx_kernel(X = X, rho = 1, opt = "rff", n_threads = 4)
+```
+
+In this example, `n_threads` is explicitly set to 4. However, users can adjust this parameter to fit their specific system resources. The function returns an S3 object of class `approx_kernel`.
+The returned object contains the kernel scaling parameter `rho`, the selected approximation method `opt`, the constructed $n \times m$ low-rank matrix `approx_factor`, the approximation rank $m$, and the reconstructed dense $n \times n$ kernel approximation `K_approx`. Depending on the selected method, it also contains method-specific components such as `n_threads` for `"nystrom"`, `eps` for `"pivoted"`, and `W`, `b`, `used_supplied_Wb`, and `n_threads` for `"rff"`. Because `K_approx` is a dense $n \times n$ matrix, `approx_kernel()` may require substantial memory for large $n$. Users who require only model fitting or the low-rank factor should use `fastkrr()`, which does not materialize the dense approximated kernel matrix.
+
+
+
+
+
+
+```{r echo=FALSE, eval =FALSE}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(FastKRR)
+set.seed(1)
+n = 1000 ; d = 1
+
+# generating data
+X = matrix(runif(n*d, 0, 1), nrow = n, ncol = d)
+y = as.vector(sin(2*pi*X^3) + rnorm(n, 0, 0.3))
+data = data.frame(X = X, y = y)
+
+X_new = matrix(seq(0, 1, length.out = 1200), ncol = 1)
+y_new = as.vector(sin(2*pi*X_new^3) + rnorm(1200, 0, 0.3))
+data_new = data.frame(X = X_new, y = y_new)
+
+
+fit_exact   = fastkrr(data, response = "y", kernel = "gaussian", opt = "exact",  verbose = TRUE)
+fit_nystrom = fastkrr(data, response = "y", kernel = "gaussian", opt = "nystrom", verbose = TRUE)
+fit_pivoted = fastkrr(data, response = "y", kernel = "gaussian", opt = "pivoted", verbose = TRUE)
+fit_rff     = fastkrr(data, response = "y", kernel = "gaussian", opt = "rff", verbose = TRUE)
+
+
+pred_exact   = predict(fit_exact,   X_new)
+pred_nystrom = predict(fit_nystrom, X_new)
+pred_pivoted = predict(fit_pivoted, X_new)
+pred_rff     = predict(fit_rff,     X_new)
+
+
+df_preds = data.frame(
+  X = X_new[, 1],
+  Exact   = pred_exact,
+  Nystrom = pred_nystrom,
+  Pivoted = pred_pivoted,
+  RFF     = pred_rff
+) %>%
+  pivot_longer(-X, names_to = "Method", values_to = "y_hat")
+
+lvl_raw = c("Exact", "Nystrom", "Pivoted", "RFF")
+lvl_lab = c("(a) Exact", "(b) Nystr\u00f6m", "(c) Pivoted Cholesky", "(d) RFF")
+
+df_preds$Method = factor(df_preds$Method, levels = lvl_raw, labels = lvl_lab)
+
+df_train = data.frame(X = X[, 1], y = y)
+
+ggplot() +
+  geom_point(
+    data = df_train, aes(x = X, y = y),
+    color = "grey70", alpha = 0.35, size = 0.6
+  ) +
+  geom_line(
+    data = df_preds, aes(x = X, y = y_hat, color = Method),
+    linewidth = 0.6
+  ) +
+  facet_wrap(~Method, ncol = 4) +
+  scale_color_manual(values = setNames(
+    c("#1f77b4", "#d62728", "#2ca02c", "#9467bd"),
+    lvl_lab
+  )) +
+  labs(x = "X", y = "y") +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "none")
+
+# ggsave(
+#   filename = "figures/comp_approx.png",
+#   plot = last_plot(),
+#   width = 14,
+#   height = 4,
+#   dpi = 300
+# )
+```
+
+
+
+```{r comp-approx, out.width="100%", fig.align='center', fig.cap=if (knitr::is_html_output()) "Comparison of kernel ridge regression fits using different computation methods: Exact, Nyström, Pivoted Cholesky, and random Fourier features. Gray points represent training data." else 'Comparison of kernel ridge regression fits using different computation methods: Exact, Nystr\\"om, Pivoted Cholesky, and random Fourier features. Gray points represent training data.'}
+knitr::include_graphics("figures/comp_approx.png")
+```
+
+
+## Parallel computation support {#Parallel-computation-support}
+
+Multi-threaded execution in \CRANpkg{FastKRR} requires OpenMP support at compile
+time. If OpenMP is unavailable, the loops controlled by OpenMP run sequentially. To benefit from parallel speedups, users need to install
+\CRANpkg{FastKRR} with an OpenMP-enabled compiler. \CRANpkg{FastKRR} uses multi-threaded computation to accelerate kernel matrix
+construction and low-rank approximations. Parts of all approximation methods except
+pivoted Cholesky can be executed in parallel. The `n_threads` argument in `fastkrr()`
+specifies the number of threads and defaults to 1. To avoid oversubscription, larger
+values are capped at `max_threads - 1`, where `max_threads` is the number of
+available cores. On systems with three or fewer cores, only one thread is used.
+
+Parallelism is applied in exactly three places. First, in `make_kernel()`, only the
+Laplace kernel is parallelized. The pairwise $\ell_1$ distance evaluations are
+distributed across threads. The Gaussian kernel is instead computed as a single
+vectorized matrix expression and is not parallelized. Second, for `opt = "nystrom"`,
+only the construction of the low-rank factor from the eigendecomposition of the
+landmark kernel matrix is parallelized. This step is distributed across the $n$ rows
+of the factor. The eigendecomposition itself and the subsequent linear solve for the
+coefficients are not parallelized. Third, for `opt = "rff"`, only the construction of
+the random feature matrix is parallelized. This step is distributed across its $m$
+columns, whereas the subsequent Cholesky solve is not parallelized. The pivoted
+Cholesky method (`opt = "pivoted"`) is not parallelized at all. It proceeds
+sequentially, selecting one pivot at a time and updating the residual matrix at each
+step. \CRANpkg{FastKRR} uses \CRANpkg{RcppArmadillo} for linear algebra and OpenMP for the parallel operations described above.
+
+
+## Regularization parameter selection {#cv-methods}
+
+
+Model selection in kernel ridge regression typically requires tuning the
+regularization parameter $\lambda$. In addition to REML-based selection, `fastkrr()`
+provides built-in cross-validation through the \CRANpkg{CVST} package.
+
+`fastkrr()` selects $\lambda$ automatically for a user-specified value of `rho`. It
+does not tune the two parameters jointly. In practice, however, $\rho$ and $\lambda$
+interact in determining model complexity. The appropriate scale of $\rho$ also depends
+heavily on covariate scaling and the data structure. By default, we fix `rho = 1`.
+Other default choices could be used instead, such as $\rho = 1/d$ or a median-heuristic
+bandwidth based on pairwise distances between covariates. When the default scale is
+not suitable for a given dataset, users may compare several candidate values of `rho`
+through an outer validation loop and re-select $\lambda$ for each candidate.
+Standardizing continuous covariates before selecting `rho` is generally recommended.
+
+The `lambda` argument accepts four forms, and the valid forms depend on
+`selection_method`. If `lambda = NULL`, a default is used. This default is a grid of
+100 values when `selection_method` is `"exactCV"` or `"fastCV"`, and a `(min, max)`
+range when `selection_method = "REML"`. A single positive value fixes `lambda`
+directly, and no selection is performed regardless of `selection_method`. A length-2
+vector specifies a `(min, max)` search range and is accepted only when
+`selection_method = "REML"`. A vector of length 3 or more specifies a candidate grid
+and is accepted only when `selection_method` is `"exactCV"` or `"fastCV"`.
+When `lambda` is a grid, either user-supplied or the default, `fastkrr()` calls
+`CVST::fastCV()` for `selection_method = "fastCV"` and `CVST::CV()` for
+`selection_method = "exactCV"`.
+
+
+```{r echo=TRUE, eval=FALSE}
+fit_default = fastkrr(data = data, response = "y", selection_method = "exactCV")
+
+fit_fixed = fastkrr(data = data, response = "y", lambda = 1e-4)
+
+fit_reml_range = fastkrr(data = data, response = "y", lambda = c(1e-8, 1e-2),
+                         selection_method = "REML")
+
+fit_grid = fastkrr(data = data, response = "y", lambda = 10^seq(-8, -2, length.out = 10),
+                   selection_method = "fastCV")
+```
+
+
+
+
+# Numerical study {#numerical}
+
+We investigate the empirical performance of kernel ridge regression under a common
+data-generating process. In all experiments, the covariates are generated
+independently, and the response is a nonlinear transformation of their row-wise mean:
+
+$$
+  y_i \;=\; f(x_i)
+          + \varepsilon_i,
+          \qquad f(x_i) = \sin\!\left( 2\pi \Big\{\tfrac{1}{d}\sum_{\ell=1}^d x_{i\ell}\Big\}^{\!3} \right)
+          \qquad \varepsilon_i \sim N(0, 0.1^2).
+$$
+This specification yields a smooth but nonlinear regression surface. It also provides
+a controlled setting for evaluating predictive accuracy. Throughout, we use the
+Gaussian kernel with a fixed scale parameter $\rho$. Differences in performance can
+therefore be attributed to factors such as the sample size, the dimension, the
+choice of computation strategy, and the procedure used to select $\lambda$.
+
+The numerical study comprises four experiments. We first compare exact fitting times across R packages (Table \@ref(tab:pack-summary)). We then compare computation time and predictive accuracy across the four fitting methods in \CRANpkg{FastKRR} (Table \@ref(tab:comparison-time-prediction)). Next, we compare procedures for selecting $\lambda$, including the time required for selection (Table \@ref(tab:cv-comparison)). Finally, we compare low-rank methods across packages at two target ranks (Table \@ref(tab:approximation-comparison)). 
+
+Computation time and predictive accuracy are evaluated in different ways. For each
+setting, computation time is measured over 100 runs on a single dataset, so its
+variability reflects run-to-run timing variation only. Predictive accuracy is
+evaluated over 100 independently generated datasets, each with new training data
+and new evaluation points. In all experiments except the one in Table \@ref(tab:cv-comparison), $\lambda$ is fixed before timing. The reported times therefore exclude hyperparameter selection.
+Whenever the `"nystrom"` and `"rff"` options of \CRANpkg{FastKRR} are used, we set
+`n_threads = 4` to reflect a moderate level of parallelism available on standard 
+desktop and laptop computers. All other \CRANpkg{FastKRR} fits use a single thread.
+
+Predictive accuracy is measured by the mean squared error (MSE) and the mean absolute
+error (MAE) between the true regression function $f$ and an estimate $g$ of $f$
+obtained from any of the compared methods,
+$$
+\text{MSE}(g) = \frac{1}{n_\text{new}} \sum_{k=1}^{n_\text{new}}
+\big(f(x^{\text{new}}_k) - g(x^{\text{new}}_k)\big)^2,
+\qquad
+\text{MAE}(g) = \frac{1}{n_\text{new}} \sum_{k=1}^{n_\text{new}}
+\big|f(x^{\text{new}}_k) - g(x^{\text{new}}_k)\big|,
+$$
+where $x^{\text{new}}_1, \ldots, x^{\text{new}}_{n_\text{new}}$ are
+$n_\text{new} = \lceil 1.2n \rceil$ evaluation points drawn independently from the
+uniform distribution on $\mathcal{X} = [0,1]^d$ and regenerated in each replication.
+The tables report the mean and standard error of each measure across the 100
+replications.
+
+
+## Computation time with external packages {#package-comparison}
+
+We first compare the runtime of exact kernel ridge regression across four R packages,
+namely \CRANpkg{KRLS}, \CRANpkg{gKRLS}, \CRANpkg{kernlab}, and \CRANpkg{FastKRR}
+(`opt = "exact"`). The experiment uses $n = 1000$ observations with $d = 3$
+covariates, a Gaussian kernel scale of $\rho = 1$, and a regularization input of $10^{-4}$ on each implementation's own scale. For \CRANpkg{FastKRR}, we set
+`n_threads = 1`. We time 100 fits on the same dataset.
+
+Table \@ref(tab:pack-summary) shows that \CRANpkg{FastKRR} has the shortest mean and
+median computation times among the four packages. \CRANpkg{gKRLS} and \CRANpkg{KRLS}
+require more computation time. These differences partly reflect the broader
+functionality of these packages, which are not designed solely for exact KRR. For
+the \CRANpkg{kernlab} benchmark, we construct $K$ with `kernlab::kernelMatrix()` and
+compute the coefficients as `solve(A) %*% y`, where $A = K + n\lambda I_n$. In
+contrast, \CRANpkg{FastKRR} combines an optimized C++ implementation with
+Cholesky-based computation for exact KRR.
+
+
+```{r echo=FALSE, eval=TRUE}
+library(dplyr)
+library(knitr)
+library(kableExtra)
+
+summarize_package_comparison = function(
+    benchmark_result,
+    prediction_result,
+    m_value = NULL,
+    n_value = NULL,
+    d_value = NULL
+) {
+  time_df = benchmark_result %>%
+    as.data.frame() %>%
+    mutate(expr = as.character(expr))
+  
+  if (!is.null(n_value) && !is.null(d_value)) {
+    suffix = paste0("_n", n_value, "d", d_value, "$")
+    time_df = time_df %>%
+      filter(grepl(suffix, expr)) %>%
+      mutate(
+        Method = sub(suffix, "", expr),
+        time_sec = time / 1e9)
+  } else {
+    time_df = time_df %>%
+      mutate(
+        Method = expr,
+        time_sec = time / 1e9)
+  }
+  
+  time_summary = time_df %>%
+    group_by(Method) %>%
+    summarise(
+      Time_mean = mean(time_sec, na.rm = TRUE),
+      
+      Time_se = sd(time_sec, na.rm = TRUE) /
+        sqrt(sum(!is.na(time_sec))),
+      
+      Time_median = median(time_sec, na.rm = TRUE),
+      
+      .groups = "drop"
+    )
+  
+  prediction_long = purrr::imap_dfr(
+    prediction_result,
+    function(result_list, method_name) {
+      
+      purrr::map_dfr(
+        result_list,
+        function(result) {
+          tibble(
+            Method = method_name,
+            MSE = mean(result^2, na.rm = TRUE),
+            MAE = mean(abs(result), na.rm = TRUE))
+        })})
+  
+  prediction_summary = prediction_long %>%
+    group_by(Method) %>%
+    summarise(
+      MSE_mean = mean(MSE, na.rm = TRUE),
+      
+      MSE_se = sd(MSE, na.rm = TRUE) /
+        sqrt(sum(!is.na(MSE))),
+      
+      MAE_mean = mean(MAE, na.rm = TRUE),
+      
+      MAE_se = sd(MAE, na.rm = TRUE) /
+        sqrt(sum(!is.na(MAE))),
+      
+      .groups = "drop")
+  
+  result = time_summary %>%
+    left_join(
+      prediction_summary,
+      by = "Method"
+    ) %>%
+    mutate(
+      `Mean (SE)` = sprintf(
+        "%.4f (%.4f)",
+        Time_mean,
+        Time_se
+      ),
+      
+      Median = sprintf(
+        "%.4f",
+        Time_median
+      ),
+      
+      `MSE (SE)` = sprintf(
+        "%.4f (%.4f)",
+        MSE_mean,
+        MSE_se
+      ),
+      
+      `MAE (SE)` = sprintf(
+        "%.4f (%.4f)",
+        MAE_mean,
+        MAE_se
+      )
+    )
+  
+  
+  if (!is.null(m_value)) {result$m = m_value}
+  
+  if (!is.null(n_value)) {result$n = n_value}
+  
+  if (!is.null(d_value)) {result$d = d_value}
+  
+  id_columns = c("Method", "m", "n", "d")
+  
+  id_columns = id_columns[id_columns %in% names(result)]
+  
+  result %>%
+    select(
+      all_of(id_columns),
+      `Mean (SE)`,
+      Median,
+      `MSE (SE)`,
+      `MAE (SE)`
+    )
+}
+
+
+calc_metric = function(pkg_error_list) {
+  mse = sapply(pkg_error_list, function(err) {
+    err = as.vector(err)
+    mean(err^2, na.rm = TRUE)
+  })
+  mae = sapply(pkg_error_list, function(err) {
+    err = as.vector(err)
+    mean(abs(err), na.rm = TRUE)
+  })
+  data.frame(
+    MSE_mean = mean(mse, na.rm = TRUE),
+    MSE_se   = sd(mse, na.rm = TRUE)/sqrt(100),
+    MAE_mean = mean(mae, na.rm = TRUE),
+    MAE_se   = sd(mae, na.rm = TRUE)/sqrt(100)
+  )
+}
+```
+
+```{r pack-summary, echo=FALSE, message=FALSE, warning=FALSE, results='asis', out.width="100%"}
+
+load_from_fastkrr_github("table2_compare_time_packages_fastkrr(n1000d3)",
+                         extension = ".Rdata")
+df = as.data.frame(krr_compare)
+
+summary_tbl = df %>%
+  group_by(expr) %>%
+  summarize(
+    Mean   = mean(time)   / 1e9,
+    SE     = sd(time) / sqrt(100) / 1e9,
+    Median = median(time) / 1e9,
+    .groups = "drop"
+  )
+
+colnames(summary_tbl)[colnames(summary_tbl) == "expr"] = "Package"
+
+caption_text = paste0("Computation time (seconds) of exact kernel ridge regression for four R packages (\\CRANpkg{KRLS}, \\CRANpkg{gKRLS}, \\CRANpkg{kernlab}, and \\CRANpkg{FastKRR}) over 100 runs on one dataset ($n=1000$, $d=3$, Gaussian kernel with $\\rho=1$). The regularization input is fixed at $10^{-4}$ on each implementation's own scale. ", if (knitr::is_html_output()) "For **FastKRR**, `n_threads = 1`. " else "For \\CRANpkg{FastKRR}, \\texttt{n\\_threads = 1}. ", "Lower is better.")
+
+# ---------------- HTML OUTPUT ----------------
+if (knitr::is_html_output()) {
+
+  knitr::kable(
+    summary_tbl,
+    format  = "html",
+    digits  = 4,
+    caption = caption_text
+  ) %>%
+    kable_styling(
+      full_width = FALSE,
+      bootstrap_options = c("striped", "hover", "condensed"),
+      position = "center"
+    ) %>%
+    column_spec(1, bold = TRUE)
+
+# ---------------- PDF OUTPUT ----------------
+} else {
+
+  knitr::kable(
+    summary_tbl,
+    format   = "latex",
+    booktabs = TRUE,
+    digits   = 4,
+    caption  = caption_text,
+    label    = "pack-summary",
+    escape   = FALSE,
+    align    = "c"
+  ) %>%
+    kable_styling(position = "center")
+}
+```
+
+
+## Computation time and predictive accuracy in \CRANpkg{FastKRR} {#time-acc}
+
+We next compare the four computation strategies in \CRANpkg{FastKRR}, namely
+`"exact"`, `"nystrom"`, `"pivoted"`, and `"rff"`. We generate $n \in \{5000, 10000\}$
+observations with $d \in \{3, 5, 7\}$ covariates and use a Gaussian kernel scale of
+$\rho = 1$. For each computation strategy and simulation setting, the regularization
+parameter is first estimated by REML in a preliminary tuning step. It is then held
+fixed when computation time and predictive accuracy are measured. For the `"nystrom"` and `"rff"` options, we set `n_threads = 4` and determine the approximation rank $m$ by our target approximation rank formula. For the `"pivoted"` option, we use the default rank cap and set the residual-trace tolerance to $\epsilon = 10^{-6}$.
+
+Table \@ref(tab:comparison-time-prediction) reports the results. In the lower-dimensional settings ($d = 3$), the `"nystrom"` and `"pivoted"` options substantially reduce computation time while generally retaining predictive accuracy close to that of the `"exact"` method. In the higher-dimensional settings ($d = 5$ and $7$), the `"rff"` option provides a favorable overall trade-off. It combines the shortest runtime with lower MSE and MAE than the other approximation methods, although it remains less accurate than `"exact"`.
+The `"pivoted"` option requires more computation time than the other approximation
+methods under this configuration.
+This is partly because it runs on a single thread, whereas
+`n_threads = 4` is used for `"nystrom"` and `"rff"`.
+Overall, the results suggest that `"nystrom"` and `"pivoted"` are useful options
+at $d = 3$, whereas `"rff"` is particularly attractive
+for the larger and higher-dimensional settings considered.
+
+```{r comparison-time-prediction, results='asis', echo=FALSE}
+library(tibble)
+
+load_from_fastkrr_github("table3_compare_prediction (n10000d3)",
+                         extension = ".Rdata")
+load_from_fastkrr_github("table3_compare_prediction (n10000d5)",
+                         extension = ".Rdata")
+load_from_fastkrr_github("table3_compare_prediction (n10000d7)",
+                         extension = ".Rdata")
+load_from_fastkrr_github("table3_compare_prediction (n5000d3)",
+                         extension = ".Rdata")
+load_from_fastkrr_github("table3_compare_prediction (n5000d5)",
+                         extension = ".Rdata")
+load_from_fastkrr_github("table3_compare_prediction (n5000d7)",
+                         extension = ".Rdata")
+
+load_from_fastkrr_github("table3_compare_time_opt(all)",
+                         extension = ".Rdata")
+time_tbl = time_data %>%
+  as.data.frame() %>%
+  mutate(
+    expr = as.character(expr),
+    Method = sub("_n[0-9]+d[0-9]+$", "", expr),
+    n = as.integer(sub(".*_n([0-9]+)d[0-9]+$", "\\1", expr)),
+    d = as.integer(sub(".*d([0-9]+)$", "\\1", expr)),
+    time_sec = time / 1e9
+  ) %>%
+  group_by(Method, n, d) %>%
+  summarise(
+    Mean = mean(time_sec, na.rm = TRUE),
+    SE = sd(time_sec, na.rm = TRUE) /
+      sqrt(sum(!is.na(time_sec))),
+    Median = median(time_sec, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+
+summary_metric_n5000d3 = do.call(rbind, lapply(compare_packages_exact_n5000d3, calc_metric))
+
+summary_metric_n5000d5 = do.call(rbind, lapply(compare_packages_exact_n5000d5, calc_metric))
+
+summary_metric_n5000d7 = do.call(rbind, lapply(compare_packages_exact_n5000d7, calc_metric))
+
+summary_metric_n10000d3 = do.call(rbind, lapply(compare_packages_exact_n10000d3, calc_metric))
+
+summary_metric_n10000d5 = do.call(rbind, lapply(compare_packages_exact_n10000d5, calc_metric))
+
+summary_metric_n10000d7 = do.call(rbind, lapply(compare_packages_exact_n10000d7, calc_metric))
+
+metric_tbl = bind_rows(
+  summary_metric_n5000d3 %>%
+    rownames_to_column("method_short") %>%
+    mutate(n = 5000, d = 3),
+
+  summary_metric_n5000d5 %>%
+    rownames_to_column("method_short") %>%
+    mutate(n = 5000, d = 5),
+
+  summary_metric_n5000d7 %>%
+    rownames_to_column("method_short") %>%
+    mutate(n = 5000, d = 7),
+
+  summary_metric_n10000d3 %>%
+    rownames_to_column("method_short") %>%
+    mutate(n = 10000, d = 3),
+
+  summary_metric_n10000d5 %>%
+    rownames_to_column("method_short") %>%
+    mutate(n = 10000, d = 5),
+
+  summary_metric_n10000d7 %>%
+    rownames_to_column("method_short") %>%
+    mutate(n = 10000, d = 7)
+) %>%
+  mutate(
+    Method = recode(
+      method_short,
+      exact   = "FastKRR_exact",
+      nystrom = "FastKRR_nystrom",
+      pivoted = "FastKRR_pivoted",
+      rff     = "FastKRR_rff"
+    )
+  ) %>%
+  select(
+    Method,
+    n,
+    d,
+    MSE_mean,
+    MSE_se,
+    MAE_mean,
+    MAE_se
+  )
+
+final_tbl = time_tbl %>%
+  left_join(metric_tbl, by = c("Method", "n", "d")) %>%
+  mutate(
+    Method = factor(
+      Method,
+      levels = c(
+        "FastKRR_exact",
+        "FastKRR_nystrom",
+        "FastKRR_pivoted",
+        "FastKRR_rff"
+      )
+    )
+  ) %>%
+  arrange(Method, n, d)
+
+
+final_tbl = time_tbl %>%
+  left_join(metric_tbl, by = c("Method", "n", "d")) %>%
+  mutate(Method = factor(Method, levels = c(
+    "FastKRR_exact",
+    "FastKRR_nystrom",
+    "FastKRR_pivoted",
+    "FastKRR_rff"))) %>%
+  arrange(Method, n, d)
+
+final_tbl_print = final_tbl %>%
+  arrange(Method, n, d) %>%
+  mutate(
+    Method = recode(
+      as.character(Method),
+      "FastKRR_exact"    = "exact",
+      "FastKRR_nystrom" = "nystrom",
+      "FastKRR_pivoted" = "pivoted",
+      "FastKRR_rff"     = "rff"
+    )) %>%
+  group_by(Method) %>%
+  mutate(
+    Method_print = ifelse(row_number() == 1, paste0("\\textbf{", Method, "}"), "~"),
+
+    n_print = ifelse(!duplicated(n), as.character(n), "~"),
+
+    `Mean (SE)` = sprintf("%.4f (%.4f)", Mean, SE),
+
+    Median = sprintf("%.4f", Median),
+
+    `MSE (SE)` = sprintf("%.4f (%.4f)", MSE_mean, MSE_se),
+
+    `MAE (SE)` = sprintf("%.4f (%.4f)", MAE_mean, MAE_se)) %>%
+  ungroup() %>%
+  select(
+    Method = Method_print,
+    n = n_print,
+    d,
+    `Mean (SE)`,
+    Median,
+    `MSE (SE)`,
+    `MAE (SE)`
+  )
+
+
+
+colnames(final_tbl)[1] = "FastKRR option"
+
+caption_txt_pdf = "Computation time and predictive accuracy across $n \\in \\{5000, 10000\\}$ and $d \\in \\{3, 5, 7\\}$ for the \\texttt{exact}, \\texttt{nystrom}, \\texttt{pivoted}, and \\texttt{rff} computation strategies. For each strategy and simulation setting, the regularization parameter $\\lambda$ is estimated by REML in a preliminary tuning step and then held fixed, so computation time excludes this step. The Gaussian kernel scale parameter $\\rho$ is fixed at 1. The \\texttt{nystrom} and \\texttt{rff} strategies use \\texttt{n\\_threads = 4}. The rank $m$ is set by the default formula, and \\texttt{pivoted} uses a residual-trace tolerance of $\\epsilon = 10^{-6}$. Times are based on 100 runs on one dataset per setting, and prediction errors are based on 100 independently generated datasets. Computation time is reported in seconds. Lower is better."
+
+caption_txt_html = "Computation time and predictive accuracy across $n \\in \\{5000, 10000\\}$ and $d \\in \\{3, 5, 7\\}$ for the `exact`, `nystrom`, `pivoted`, and `rff` computation strategies. For each strategy and simulation setting, the regularization parameter $\\lambda$ is estimated by REML in a preliminary tuning step and then held fixed, so computation time excludes this step. The Gaussian kernel scale parameter $\\rho$ is fixed at 1. The `nystrom` and `rff` strategies use `n_threads = 4`. The rank $m$ is set by the default formula, and `pivoted` uses a residual-trace tolerance of $\\epsilon = 10^{-6}$. Times are based on 100 runs on one dataset per setting, and prediction errors are based on 100 independently generated datasets. Computation time is reported in seconds. Lower is better."
+
+if (knitr::is_latex_output()) {
+
+  knitr::kable(
+    final_tbl_print,
+    format = "latex",
+    booktabs = TRUE,
+    linesep = "",
+    caption = caption_txt_pdf,
+    label = "comparison-time-prediction",
+    escape = FALSE,
+    align = c("l", "c", "c", "c", "c", "c", "c"),
+    col.names = c(
+      "FastKRR option",
+      "$n$",
+      "$d$",
+      "Mean (SE)",
+      "Median",
+      "MSE (SE)",
+      "MAE (SE)"
+    )
+  ) %>%
+    kableExtra::add_header_above(
+      c(
+        " " = 3,
+        "Time" = 2,
+        "Prediction" = 2
+      ),
+      escape = FALSE
+    ) %>%
+    kableExtra::row_spec(
+      c(6, 12, 18),
+      extra_latex_after = "\\addlinespace"
+    )%>%
+    kableExtra::row_spec(c(6, 12, 18), hline_after = TRUE) %>%
+    kableExtra::kable_styling(
+      position = "center",
+      latex_options = "hold_position",
+      font_size = 8
+    )
+} else {
+
+  final_tbl_print_html = final_tbl_print %>%
+    mutate(
+      Method = ifelse(Method == "~", "", sub("^\\\\textbf\\{(.*)\\}$", "\\1", Method)),
+      n = ifelse(n == "~", "", n)
+    )
+
+  knitr::kable(
+    final_tbl_print_html,
+    format = "html",
+    caption = caption_txt_html,
+    escape = FALSE,
+    col.names = c(
+      "FastKRR option",
+      "<i>n</i>",
+      "<i>d</i>",
+      "Mean (SE)",
+      "Median",
+      "MSE (SE)",
+      "MAE (SE)"
+    )
+  ) %>%
+    kableExtra::add_header_above(
+      c(
+        " " = 3,
+        "Time" = 2,
+        "Prediction" = 2
+      )
+    ) %>%
+    kableExtra::kable_styling(
+      full_width = FALSE,
+      bootstrap_options = c(
+        "striped",
+        "hover",
+        "condensed"
+      ),
+      position = "center"
+    ) %>% kableExtra::row_spec(c(6, 12, 18), extra_css = "border-bottom: 1px solid black;") %>%
+    kableExtra::column_spec(
+      1,
+      bold = TRUE
+    )
+}
+```
+
+
+
+
+## Model selection efficiency {#cv-study}
+
+We next evaluate the efficiency of hyperparameter selection,
+including the cost of choosing the regularization parameter $\lambda$. We compare the
+three model-selection procedures in \CRANpkg{FastKRR}, namely exact $k$-fold CV
+(`exactCV`), sequential-testing cross-validation (`fastCV`), and restricted maximum
+likelihood (`REML`). These are compared with \CRANpkg{KRLS}, which selects $\lambda$
+by generalized cross-validation (GCV), and \CRANpkg{gKRLS}, which selects the
+smoothing parameter by REML through \CRANpkg{mgcv}. Unlike the other experiments, the reported computation time here includes the selection of $\lambda$.
+
+The experiment follows the data-generating process described
+above, with $n = 1000$ observations, $d = 3$ covariates, and a Gaussian kernel scale
+of $\rho = 1$. All methods use exact kernel computation. For \CRANpkg{gKRLS}, no
+sketching or input standardization is applied, and the kernel bandwidth is set to
+match $\rho = 1$. The removal of numerically unstable directions of the penalty
+matrix is also turned off (`remove_instability = FALSE`), so that the full kernel is
+used. `exactCV` and `fastCV` select $\lambda$ from 100 log-spaced
+values in $[10^{-11}, 10^{-7}]$, and `REML` searches over the same interval.
+For each procedure, we time 100 runs on the same dataset and evaluate predictive accuracy on 100 independently generated datasets.
+
+```{r cv-comparison, echo=FALSE, message=FALSE, warning=FALSE, results='asis'}
+library(dplyr)
+library(knitr)
+library(kableExtra)
+
+# Load data
+load_from_fastkrr_github("table4_compare_time_cv",
+                         extension = ".Rdata")
+
+load_from_fastkrr_github("table4_compare_cv_prediction (n1000d3)",
+                         extension = ".Rdata")
+
+df = as.data.frame(time_data_cv_n1000d3)
+
+
+df$expr = factor(
+  df$expr,
+  levels = c("KRLS_gcv_n1000d3", "gKRLS_reml_n1000d3", "FastKRR_exactcv_n1000d3", "FastKRR_fastcv_n1000d3", "FastKRR_reml_n1000d3"),
+  labels = c("KRLS (GCV)", "gKRLS (REML)", "FastKRR (exactCV)", "FastKRR (fastCV)", "FastKRR (REML)")
+)
+
+summary_cv = df %>%
+  group_by(expr) %>%
+  summarize(
+    Mean     = mean(time) / 1e9,
+    SE       = sd(time) / sqrt(100) / 1e9,
+    Median   = median(time) / 1e9,
+    .groups  = "drop"
+  )
+
+colnames(summary_cv)[colnames(summary_cv) == "expr"] = "Option"
+
+summary_cv_pred_n1000d3 = do.call(rbind, lapply(compare_cv_pred_n1000d3, calc_metric))
+summary_cv_table4 = cbind(summary_cv, summary_cv_pred_n1000d3)
+
+#
+# colnames(summary_cv_table4) = c("Option", "Mean", "SE", "Median", "MSE mean", "MSE SE", "MAE mean", "MAE SE")
+# summary_cv_table4 = summary_cv_table4[, -1]
+
+summary_cv_table4 = summary_cv_table4 %>%mutate(
+  `Mean (SE)` = sprintf("%.4f (%.4f)", Mean, SE),
+
+    Median = sprintf(
+      "%.4f",
+      Median
+    ),
+
+    `MSE (SE)` = sprintf(
+      "%.4f (%.4f)",
+      MSE_mean,
+      MSE_se
+    ),
+
+    `MAE (SE)` = sprintf(
+      "%.4f (%.4f)",
+      MAE_mean,
+      MAE_se
+    )
+  ) %>%
+  select(
+    Option,
+    `Mean (SE)`,
+    Median,
+    `MSE (SE)`,
+    `MAE (SE)`
+  )
+
+rownames(summary_cv_table4) = NULL
+
+caption_txt_pdf =
+"Computation time, including regularization parameter selection, and predictive accuracy ($n=1000$, $d=3$, $\\rho=1$) for \\CRANpkg{KRLS} (GCV), \\CRANpkg{gKRLS} (REML), and \\CRANpkg{FastKRR} with \\texttt{exactCV}, \\texttt{fastCV}, and \\texttt{REML}. All methods use exact kernel computation. Times are based on 100 runs on one dataset per setting, and prediction errors are based on 100 independently generated datasets. Computation time is reported in seconds, and predictive accuracy is summarized by MSE and MAE. Lower is better."
+
+caption_txt_html =
+"Computation time, including regularization parameter selection, and predictive accuracy ($n=1000$, $d=3$, $\\rho=1$) for \\CRANpkg{KRLS} (GCV), \\CRANpkg{gKRLS} (REML), and \\CRANpkg{FastKRR} with `exactCV`, `fastCV`, and `REML`. All methods use exact kernel computation. Times are based on 100 runs on one dataset per setting, and prediction errors are based on 100 independently generated datasets. Computation time is reported in seconds, and predictive accuracy is summarized by MSE and MAE. Lower is better."
+
+# ---- PDF: LaTeX output ----
+if (knitr::is_latex_output()) {
+
+  knitr::kable(
+    summary_cv_table4,
+    format   = "latex",
+    booktabs = TRUE,
+    digits   = 4,
+    caption  = caption_txt_pdf,
+    label    = "cv-comparison",
+    escape   = FALSE,
+    align    = "c"
+  ) %>%
+    kable_styling(position = "center")%>%
+    kableExtra::add_header_above(
+      c(
+        " " = 1,
+        "Time" = 2,
+        "Prediction" = 2
+      ),
+      escape = FALSE
+    )
+
+} else {
+
+# ---- HTML output ----
+
+  knitr::kable(
+    summary_cv_table4,
+    format  = "html",
+    digits  = 4,
+    caption = caption_txt_html
+  ) %>%
+    kableExtra::add_header_above(
+      c(
+        " " = 1,
+        "Time" = 2,
+        "Prediction" = 2
+      ),
+      escape = FALSE
+    )%>%
+    kable_styling(
+      full_width = FALSE,
+      bootstrap_options = c("striped", "hover", "condensed"),
+      position = "center"
+    ) %>%
+    column_spec(1, bold = TRUE)
+}
+```
+
+Table \@ref(tab:cv-comparison) reports the computation time,
+including the selection of $\lambda$, and the predictive accuracy of the five
+procedures. Within \CRANpkg{FastKRR}, `fastCV` is substantially faster than
+`exactCV` while achieving comparable MSE and MAE. The sequential procedure can reduce computation by eliminating poorly performing candidates and by stopping the search when the remaining candidates have similar recent performance.
+
+Within \CRANpkg{FastKRR}, `REML` is the fastest option in this experiment because it optimizes the regularization parameter continuously by a Newton--Raphson procedure instead of evaluating a predefined grid. Despite this different optimization strategy, `REML` yields predictive performance comparable to both `exactCV` and `fastCV`. The two approaches also differ in
+their tuning criterion. Both CV procedures use validation errors to compare candidates on a finite grid. In contrast, `REML` maximizes the
+marginal likelihood by continuous optimization over an interval on the log
+scale.
+
+Among the other packages, \CRANpkg{KRLS} with GCV is also
+fast but yields somewhat larger errors than \CRANpkg{FastKRR}. \CRANpkg{gKRLS} with
+REML requires the longest computation time among the five procedures
+and yields larger errors in this configuration. This configuration uses the full,
+unsketched kernel, unlike the sketched implementation of \CRANpkg{gKRLS} considered in
+Table \@ref(tab:approximation-comparison). The result should therefore be read as
+specific to this exact-kernel setting rather than as a general comparison. Moreover,
+\CRANpkg{KRLS} and \CRANpkg{gKRLS} offer features that \CRANpkg{FastKRR} does not.
+These include uncertainty quantification and, for \CRANpkg{gKRLS}, non-Gaussian
+likelihoods and additive terms alongside the kernel.
+
+Thus, \CRANpkg{FastKRR} provides complementary options for hyperparameter selection.
+Users can choose `exactCV` or `fastCV` for tuning over an explicit grid, with shorter run times for `fastCV` in this experiment.
+Alternatively, they can choose `REML` for continuous optimization over a specified
+interval. In this experiment, the three
+selection procedures in \CRANpkg{FastKRR} show similar MSE and MAE. With the cost of
+selecting $\lambda$ included, `fastCV` and `REML` require less computation time than
+`exactCV`.
+
+
+## Efficiency of the approximation methods in \CRANpkg{FastKRR}
+
+We compare the computational and predictive performance of the approximation methods
+in \CRANpkg{FastKRR} with those in \CRANpkg{KRLS} and \CRANpkg{gKRLS}. The experiment
+uses $n = 10000$ observations with $d = 3$ covariates. For \CRANpkg{FastKRR}, we set `n_threads = 4` for the `"nystrom"` and `"rff"` options. To account for differences in how the approximation rank is chosen,
+we consider two values of $m$, which are rank caps for the pivoted Cholesky fits. The value $m = 110$ corresponds to the default formula
+used by \CRANpkg{gKRLS}, and $m = 208$ is obtained from the target approximation rank
+formula in \CRANpkg{FastKRR}. For each package, the regularization parameter is
+selected in advance by its own selection procedure and then held fixed during
+benchmarking. The reported computation times therefore exclude hyperparameter
+selection and reflect model fitting only.
+
+
+```{r approximation-comparison, echo=FALSE, message=FALSE, warning=FALSE, results='asis'}
+# Load data
+load_from_fastkrr_github("table5_compare_prediction(n10000d3_m110)",
+                         extension = ".Rdata")
+compare_packages_approx_n10000d3m110 = compare_packages_approx_n10000d3
+names(compare_packages_approx_n10000d3m110) = c("KRLS-nystrom", "gKRLS-sketched", "FastKRR-nystrom", "FastKRR-pivoted", "FastKRR-rff")
+
+
+load_from_fastkrr_github("table5_compare_prediction(n10000d3_m208)",
+                         extension = ".Rdata")
+compare_packages_approx_n10000d3m208 = compare_packages_approx_n10000d3
+names(compare_packages_approx_n10000d3m208) = c("KRLS-nystrom", "gKRLS-sketched", "FastKRR-nystrom", "FastKRR-pivoted", "FastKRR-rff")
+
+
+load_from_fastkrr_github("table5_compare_time_pkg(n10000d3_m110)",
+                         extension = ".Rdata")
+krr_pkg_compare_n10000d3m110 = krr_pkg_compare_n10000d3
+krr_pkg_compare_n10000d3m110$expr = factor(
+  krr_pkg_compare_n10000d3m110$expr,
+  levels = c("gKRLS", "FastKRR_nystrom", "FastKRR_rff", "FastKRR_pivoted", "KRLS"),
+  labels = c("gKRLS-sketched", "FastKRR-nystrom", "FastKRR-rff", "FastKRR-pivoted", "KRLS-nystrom")
+)
+
+load_from_fastkrr_github("table5_compare_time_pkg(n10000d3_m208)",
+                         extension = ".Rdata")
+krr_pkg_compare_n10000d3m208 = krr_pkg_compare_n10000d3
+krr_pkg_compare_n10000d3m208$expr = factor(
+  krr_pkg_compare_n10000d3m208$expr,
+  levels = c("gKRLS", "FastKRR_nystrom", "FastKRR_rff", "FastKRR_pivoted", "KRLS"),
+  labels = c("gKRLS-sketched", "FastKRR-nystrom", "FastKRR-rff", "FastKRR-pivoted", "KRLS-nystrom")
+)
+
+
+table_m110 = summarize_package_comparison(krr_pkg_compare_n10000d3m110,
+                                          compare_packages_approx_n10000d3m110, 110)
+
+table_m208 = summarize_package_comparison(krr_pkg_compare_n10000d3m208,
+                                          compare_packages_approx_n10000d3m208, 208)
+
+
+method_order = c(
+  "KRLS-nystrom",
+  "gKRLS-sketched",
+  "FastKRR-nystrom",
+  "FastKRR-pivoted",
+  "FastKRR-rff"
+)
+
+
+table_final = bind_rows(
+  table_m110,
+  table_m208
+) %>%
+  mutate(
+    Method = factor(
+      Method,
+      levels = method_order
+    )
+  ) %>%
+  arrange(m, Method) %>%
+  mutate(
+    Method = as.character(Method),
+    m_display = ifelse(
+      duplicated(m),
+      "",
+      as.character(m)
+    )
+  ) %>%
+  select(
+    `m` = m_display,
+    Method,
+    `Mean (SE)`,
+    Median,
+    `MSE (SE)`,
+    `MAE (SE)`
+  )
+
+caption_txt_pdf = "Computation time and predictive accuracy for the approximation methods in \\CRANpkg{KRLS}, \\CRANpkg{gKRLS}, and \\CRANpkg{FastKRR} with target ranks $m = 110$ and $m = 208$ ($n=10000$, $d=3$, $\\rho=1$). For each method, the regularization parameter $\\lambda$ is fixed at its preselected value, so computation time excludes hyperparameter selection. For \\CRANpkg{FastKRR}, the \\texttt{nystrom} and \\texttt{rff} options use \\texttt{n\\_threads = 4}. Times are based on 100 runs on one dataset per setting, and prediction errors are based on 100 independently generated datasets. Computation time is reported in seconds. Lower is better."
+
+caption_txt_html = "Computation time and predictive accuracy for the approximation methods in **KRLS**, **gKRLS**, and **FastKRR** with target ranks $m = 110$ and $m = 208$ ($n=10000$, $d=3$, $\\rho=1$). For each method, the regularization parameter $\\lambda$ is fixed at its preselected value, so computation time excludes hyperparameter selection. For **FastKRR**, the `nystrom` and `rff` options use `n_threads = 4`. Times are based on 100 runs on one dataset per setting, and prediction errors are based on 100 independently generated datasets. Computation time is reported in seconds. Lower is better."
+
+if (knitr::is_latex_output()) {
+
+  knitr::kable(
+    table_final,
+    format = "latex",
+    booktabs = TRUE,
+    caption = caption_txt_pdf,
+    label = "approximation-comparison",
+    escape = FALSE,
+    align = c("c", "l", "c", "c", "c", "c"),
+    col.names = c(
+      "$m$",
+      "Method",
+      "Mean (SE)",
+      "Median",
+      "MSE (SE)",
+      "MAE (SE)"
+    )
+  ) %>% kableExtra::add_header_above(
+      c(
+        " " = 2,
+        "Time" = 2,
+        "Prediction" = 2
+      ),
+      escape = FALSE
+    )%>%
+    kableExtra::kable_styling(
+      position = "center",
+      latex_options = "hold_position",
+      font_size = 9
+    ) %>%
+    kableExtra::row_spec(5, hline_after = TRUE) %>%
+    kableExtra::column_spec(2, bold = TRUE )
+
+} else {
+
+  knitr::kable(
+    table_final,
+    format = "html",
+    caption = caption_txt_html,
+    escape = FALSE,
+    col.names = c(
+      "<i>m</i>",
+      "Method",
+      "Mean (SE)",
+      "Median",
+      "MSE (SE)",
+      "MAE (SE)"
+    )
+  ) %>%
+    kableExtra::add_header_above(
+      c(
+        " " = 2,
+        "Time" = 2,
+        "Prediction" = 2
+      ),
+      escape = FALSE
+    ) %>%
+    kableExtra::kable_styling(
+      full_width = FALSE,
+      bootstrap_options = c(
+        "striped",
+        "hover",
+        "condensed"
+      ),
+      position = "center"
+    ) %>%
+    kableExtra::row_spec(5, extra_css = "border-bottom: 1px solid black;") %>%
+    kableExtra::column_spec(
+      2,
+      bold = TRUE
+    )
+}
+```
+
+
+
+
+Table \@ref(tab:approximation-comparison) compares computation time and predictive
+accuracy under the two target ranks. At $m = 110$, all \CRANpkg{FastKRR} options are
+faster than \CRANpkg{KRLS} and \CRANpkg{gKRLS}. In accuracy, `"pivoted"` is comparable
+to \CRANpkg{gKRLS}, whereas `"nystrom"` and `"rff"` are less accurate. With
+$m = 110$, the accuracy of `"nystrom"` also varies more across replications,
+reflecting its random landmark selection. At $m = 208$, this computational advantage
+is retained, and the `"nystrom"` and `"pivoted"` options achieve MSE and MAE
+comparable to those of \CRANpkg{gKRLS} in this $d = 3$ setting.
+
+
+
+
+# Integration with the \CRANpkg{tidymodels} ecosystem {#tidymodels}
+
+## High-level interface for model fitting and tuning
+
+
+The \CRANpkg{tidymodels} framework provides a modular interface for model
+specification, preprocessing, resampling, tuning, and evaluation. It does so through
+packages such as \CRANpkg{parsnip}, \CRANpkg{recipes}, \CRANpkg{workflows},
+\CRANpkg{tune}, and \CRANpkg{dials}. To make \CRANpkg{FastKRR} available within this
+framework, we provide a \CRANpkg{parsnip} model specification, `krr_reg()`, backed by
+the \CRANpkg{FastKRR} engine.
+
+Through `krr_reg()`, users specify the kernel and the computational strategy `opt`,
+which is one of `exact`, `nystrom`, `pivoted`, and `rff`. They also specify `m` when
+applicable, the kernel scale $\rho$, and the regularization penalty $\lambda$. In the
+current interface, $\lambda$ can be tuned with the resampling and tuning tools in
+\CRANpkg{tidymodels}. Switching between exact computation and the Nyström, pivoted
+Cholesky, and random Fourier feature approximations requires only a change to the
+model specification. The rest of the preprocessing, resampling, and evaluation
+workflow remains unchanged.
+
+
+
+## Example with \CRANpkg{parsnip}, \CRANpkg{workflows}, and \CRANpkg{tune}
+
+To illustrate the practical use of \CRANpkg{FastKRR} within the \CRANpkg{tidymodels}
+ecosystem, we analyze the `ames` housing dataset [@kuhn2022tidy]. This dataset is a
+well-known benchmark for regression tasks with heterogeneous predictors. It contains
+$2{,}930$ residential properties in Ames, Iowa, described by $73$ predictors together with their sale prices. Because the distribution of sale prices is right-skewed, we use the base-10 logarithm of the sale price, $\log_{10}$(`Sale_Price`), as the response.
+
+### Data preparation
+
+We focus on the spatial variables `Longitude` and `Latitude` to demonstrate how
+kernel ridge regression can learn a smooth surface of housing prices. The data are
+split into training (80%) and test (20%) sets, with stratification on the response.
+
+```{r echo=TRUE, eval=TRUE}
+library(tidymodels)
+library(FastKRR)
+library(ggplot2)
+theme_set(theme_bw())
+
+data(ames)
+ames = ames %>% mutate(Sale_Price = log10(Sale_Price))
+
+set.seed(1)
+ames_split = initial_split(ames, prop = 0.8, strata = Sale_Price)
+ames_train = training(ames_split)
+ames_test  = testing(ames_split)
+```
+
+
+### Model specification and workflow
+
+We specify a Gaussian KRR model using the \CRANpkg{parsnip} interface. The kernel
+scale parameter $\rho$ is fixed at 1, and the regularization parameter $\lambda$,
+given by the `penalty` argument, is tuned. The model and a simple recipe are then
+combined into a workflow object, which keeps preprocessing and model fitting together
+and makes the analysis reproducible. For simplicity, the coordinates are used on
+their original scale, and the kernel scale is not tuned. In practice, standardizing
+the covariates and comparing several values of $\rho$ may further improve the fit,
+as discussed in Section [Regularization parameter selection](#cv-methods).
+
+```{r echo=TRUE, eval=TRUE}
+# Model specification
+krr_spec = krr_reg(kernel = "gaussian", opt = "exact",
+                   rho = 1, penalty = tune()) %>%
+  set_engine("fastkrr") %>%
+  set_mode("regression")
+
+# Recipe and workflow
+rec = recipe(Sale_Price ~ Longitude + Latitude, data = ames_train)
+wf  = workflow() %>% add_recipe(rec) %>% add_model(krr_spec)
+```
+
+### Hyperparameter tuning
+
+We use 5-fold cross-validation, stratified by the response, to tune $\lambda$ over
+five log-spaced values between $10^{-10}$ and $10^{-3}$. Performance is evaluated by
+RMSE, MAE, and $R^2$.
+
+```{r echo=TRUE, eval=TRUE, fig.width=7, fig.height=3.5, out.width="80%", fig.align="center"}
+cv_folds = vfold_cv(ames_train, v = 5, strata = Sale_Price)
+param_grid = grid_regular(dials::penalty(range = c(-10, -3)), levels = 5)
+
+tune_results = tune_grid(
+  wf, resamples = cv_folds,
+  grid = param_grid,
+  metrics = metric_set(rmse, rsq, mae),
+  control = control_grid(save_pred = TRUE)
+)
+
+autoplot(tune_results) + facet_wrap(vars(.metric), nrow = 1)
+```
+
+The cross-validation results from `tune_grid()` can be visualized with `autoplot()`,
+which summarizes performance across penalty values.
+
+
+### Model selection and final evaluation
+
+The regularization parameter with the smallest cross-validated RMSE is selected. We
+then refit the workflow on the full training set with this value of $\lambda$ and
+evaluate its performance on the test set.
+
+```{r echo=TRUE, eval=TRUE}
+best_params = select_best(tune_results, metric = "rmse")
+final_spec  = finalize_model(krr_spec, best_params)
+final_wf    = workflow() %>% add_recipe(rec) %>% add_model(final_spec)
+
+final_fit   = final_wf %>% fit(data = ames_train)
+pred = predict(final_fit, ames_test) %>%
+       bind_cols(ames_test %>% select(Sale_Price))
+
+metrics(pred, truth = Sale_Price, estimate = .pred)
+```
+
+On the test data, the tuned KRR model achieves an RMSE of 0.138, an MAE of 0.106, and
+an $R^2$ of 0.386 on the $\log_{10}$ scale. This is reasonable predictive performance
+given that only longitude and latitude are used. The results suggest that geographic
+location captures meaningful spatial variation in housing prices across Ames. 
+
+
+
+### Visualizing the learned spatial surface
+
+We construct a regular longitude–latitude grid, `location_grid`, and obtain fitted log sale prices with `predict(final_fit, new_data = location_grid)`. We display these predictions as a contour plot.
+The contour levels are defined on the $\log_{10}$ scale, and the legend labels are
+back-transformed to USD.
+
+```{r ames-surface, echo=FALSE, fig.width=7, fig.height=5, out.width="100%", fig.align="center", fig.cap="Housing-price surface learned by Gaussian KRR using longitude and latitude. Legend labels are back-transformed to USD; black points indicate training locations."}
+location_grid = expand_grid(
+  Longitude = seq(min(ames_train$Longitude),
+                  max(ames_train$Longitude), length.out = 150),
+  Latitude = seq(min(ames_train$Latitude),
+                 max(ames_train$Latitude), length.out = 150)
+)
+
+surface = predict(final_fit, new_data = location_grid) %>%
+  bind_cols(location_grid)
+
+ggplot(surface, aes(Longitude, Latitude)) +
+  geom_contour_filled(
+    aes(z = .pred, fill = after_stat(level_mid)), bins = 10
+  ) +
+  geom_contour(
+    aes(z = .pred), bins = 10,
+    colour = "white", linewidth = 0.3, alpha = 0.7
+  ) +
+  geom_point(data = ames_train, size = 0.8, alpha = 0.5) +
+  scale_fill_gradientn(
+    colours = c("#2166AC", "#F7F7F7", "#B2182B"),
+    name = "Fitted price (USD)",
+    breaks = log10(c(100000, 200000, 400000, 800000)),
+    labels = c("100k", "200k", "400k", "800k")
+  ) +
+  scale_x_continuous(labels = scales::label_number(accuracy = 0.001)) +
+  scale_y_continuous(labels = scales::label_number(accuracy = 0.001)) +
+  coord_quickmap() +
+  labs(x = "Longitude", y = "Latitude") +
+  theme(panel.grid = element_blank())
+```
+
+Using longitude and latitude alone, the fitted KRR model learns a smooth spatial
+pattern in log sale prices. Fitted values are higher at some western locations than
+in the eastern cluster of observations. This surface reflects location-based
+variation only, without adjustment for other housing characteristics. Predictions in
+areas without observations should therefore be interpreted with caution.
+
+This example demonstrates how standard \CRANpkg{tidymodels} tools can be used to
+specify, tune, and fit a KRR model and to extract its learned surface for
+interpretation.
+
+
+# Concluding remarks {#conclusion}
+
+In this paper, we introduced the \CRANpkg{FastKRR} package, which provides efficient
+and flexible tools for kernel ridge regression in R. The package implements the exact
+estimator and three approximation methods (Nyström, pivoted Cholesky, and random
+Fourier features). It also provides exact and sequential-testing cross-validation,
+REML-based tuning, parallel computation, and integration with \CRANpkg{tidymodels}.
+Users can fit models, select tuning parameters, and generate predictions through a
+unified interface. Switching between exact and approximate computation requires only
+a change of the `opt` argument, which allows substantial speedups on large-scale
+problems without other changes to user code.
+
+Although \CRANpkg{FastKRR} offers substantial computational advantages in our experiments, it has a few limitations that suggest directions for future work. First, the package currently supports only two shift-invariant kernels, the Gaussian and Laplace kernels. Extending support to a broader range of kernel functions, including
+non-shift-invariant and user-defined kernels, would enhance its versatility. Second,
+\CRANpkg{FastKRR} does not natively handle categorical covariates. Users can include
+categorical variables by transforming them manually, for example by dummy or target
+encoding in a \CRANpkg{tidymodels} preprocessing pipeline. Incorporating specialized
+categorical kernels or automated encoding schemes into the package remains an
+important direction for future development.
+
+Finally, \CRANpkg{FastKRR} currently focuses on estimation and prediction and does not provide uncertainty quantification. We plan to add this functionality in a future release, for example through the multiplier bootstrap of @singh2023kernel, which constructs uniform confidence bands for the KRR regression function and reuses the matrix factorization already computed during fitting. Establishing its validity under the supported low-rank approximations and providing guidance on choosing the regularization parameter for inference remain important directions for future work.
+
+To facilitate reproducibility, we provide the R scripts, precomputed `RData` files,
+and code for reproducing the figures at
+<https://github.com/Gyeong-min-Kim/FastKRR-supplementary>. The precomputed files
+allow readers to check the results in Section [6](#numerical) without rerunning the
+computationally intensive simulations. The example in Section [7](#tidymodels),
+including its figure, can be reproduced directly from the provided code.
+
+# Acknowledgments
+
+The work of Dongha Kim was supported by the National Research Foundation of Korea (NRF) grants funded by the Korea government (MSIT) (RS-2025-24683613 and RS-2026-25496805). The work of Kwan-Young Bak was supported by the National Research Foundation of Korea (NRF) grants funded by the Korea government (MSIT) (RS-2024-00342014 and RS-2026-25586928).
+
+
