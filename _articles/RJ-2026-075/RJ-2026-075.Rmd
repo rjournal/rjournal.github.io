@@ -1,0 +1,1258 @@
+---
+title: 'Autoharp: An R Package for Autograding R/Rmd/Qmd Scripts'
+date: '2026-12-31'
+abstract: |
+  The autoharp package can be used to grade student submissions of R scripts, R Markdown or Quarto documents. For each grading task, the instructor needs to prepare a solution template that consists of test code to assess student answers. Unlike other autograders that assess isolated snippets of code, the autoharp requires students to submit complete and reproducible documents, thus placing the responsibility of setting paths and loading libraries on the student. In addition, the package defines the TreeHarp S4 class, which represents a single R expression as a tree. This allows the instructor to enforce good coding practices in R, on top of requiring that students get the correct answer. Three Shiny applications support the workflow: a grading app for instructors, a solution checker for students, and an app for exploring similarities between submissions. Using a short assignment as a running example, this paper demonstrates the typical workflow from preparing a solution template to returning marks and feedback, describes the implementation of the package, and discusses its limitations.
+draft: no
+author:
+- name: Agrawal Naman
+  affiliation: National University of Singapore
+  address:
+  - Department of Economics,
+  - AS2 06-02, 1 Arts Link,
+  - Singapore 117570
+  url: https://namanlab.github.io/
+  email: naman.a@nus.edu.sg
+  orcid: 0009-0003-7562-7414
+- name: Vik Gopal
+  affiliation: National University of Singapore
+  address:
+  - Department of Statistics and Data Science,
+  - Blk S16, Level 7, 6 Science Drive 2,
+  - Singapore 117546
+  url: https://blog.nus.edu.sg/stavg
+  email: vik.gopal@nus.edu.sg
+  orcid: 0000-0002-7232-2063
+- name: Yuting Huang
+  affiliation: National University of Singapore
+  address:
+  - Department of Statistics and Data Science,
+  - Blk S16, Level 7, 6 Science Drive 2,
+  - Singapore 117546
+  url: https://sites.google.com/view/yhuangyt
+  email: yhuang@nus.edu.sg
+  orcid: 0000-0002-8801-3193
+type: package
+output:
+  rjtools::rjournal_pdf_article:
+    toc: no
+    number_sections: yes
+  rjtools::rjournal_web_article:
+    self_contained: yes
+    toc: no
+    number_sections: yes
+bibliography: RJreferences.bib
+header-includes: \renewcommand{\thesection}{\arabic{section}}
+date_received: '2026-04-17'
+volume: 18
+issue: 4
+slug: RJ-2026-075
+
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+library(autoharp)
+library(dplyr)
+library(kableExtra)
+# Table styling applies to the PDF only (in the HTML it numbers tables twice)
+latex_styling <- function(x, ...) if (knitr::is_latex_output()) kableExtra::kable_styling(x, ...) else x
+latex_column_spec <- function(x, ...) if (knitr::is_latex_output()) kableExtra::column_spec(x, ...) else x
+
+set.seed(1234)
+```
+
+# Introduction 
+
+Programming assignments form the backbone of statistics and data science
+education. As enrolment in these courses continues to grow, instructors face
+mounting challenges: manually grading dozens or hundreds of student scripts is
+time-consuming, prone to inconsistency, and delays the feedback that students
+need to improve. The \CRANpkg{autoharp} package addresses these challenges by
+providing a semi-automatic grading system specifically designed for R scripts, R
+Markdown (Rmd) and Quarto (qmd) documents.
+
+What distinguishes the \CRANpkg{autoharp} from existing solutions is its focus on two
+pedagogical goals. First, it encourages students to write complete,
+reproducible documents rather than isolated code snippets. Second, it enables
+instructors to not only verify correctness at submission, but also track and
+provide feedback on code quality over time through static code analysis.  These
+goals reflect how data scientists actually work: producing literate analyses
+that combine code, narrative, and visualisations in a form that others can
+reproduce and build upon.
+
+## Related work
+
+Several tools exist for automated grading of R code, each with different design
+philosophies and capabilities.
+
+The \CRANpkg{gradeR} package [@gradeR] takes a straightforward approach,
+running \CRANpkg{testthat} [@testthat] assertions against student scripts and integrating with
+Gradescope for cloud-based grading. It enforces conventions such as avoiding
+absolute file paths and preserving datasets, but focuses purely on output
+correctness without analysing code structure. For interactive learning, the
+\pkg{gradethis} package [@gradethis] works within the \CRANpkg{learnr}
+[@learnr] tutorial ecosystem. It provides immediate feedback through functions
+like `grade_this_code()` for direct code comparison and `pass_if_equal()` for
+output checking. While excellent for formative assessment during self-paced
+tutorials, it evaluates individual code chunks rather than complete analysis
+documents.
+
+The \CRANpkg{ottr} package [@ottr] serves as the R extension for Otter-Grader,
+a Python-based system developed at UC Berkeley. It supports R Markdown and
+Jupyter notebooks with Docker containerisation for scalable grading. However,
+using \CRANpkg{ottr} requires familiarity with Python infrastructure, and like
+\CRANpkg{gradeR}, it checks outputs without analysing code structure.
+
+Platform-specific tools include DataCamp's \pkg{testwhat} package [@testwhat],
+which provides Submission Correctness Tests with auto-generated feedback but is
+tightly coupled to the DataCamp environment. Similarly, `nbgrader`
+[@nbgrader] operates within the Jupyter ecosystem and requires instructors to
+manage both Python and R infrastructure. Learning management system plugins
+such as CodeRunner for Moodle and CodeGrade offer R support, but these require
+specific platform integration and typically focus on grading isolated code
+snippets rather than complete analysis workflows.
+
+Table \@ref(tab:comparison-table) summarises how the \CRANpkg{autoharp} compares to
+these existing tools across key features. As the table illustrates, existing
+tools primarily focus on output correctness: they determine whether student
+code produces the expected result, but provide limited support for evaluating
+how the code was written or for managing grading workflows at scale. The
+\CRANpkg{autoharp} package extends this functionality in several directions. First,
+it has functions to perform static analysis of student code using Abstract
+Syntax Tree (AST) representations, enabling checks on coding
+practices and structure. Second, it provides tools for comparing student
+submissions to detect unusually similar solutions, helping instructors identify
+common misconceptions, as well as submissions that warrant a closer look. Third,
+it includes dedicated interfaces for both instructors and students: instructors
+can efficiently grade multiple submissions and inspect diagnostics, while
+students can run compatibility checks on their own scripts before submission.
+
+```{r comparison-table, echo=FALSE}
+comparison_df <- data.frame(
+  Feature = c("Native R Support","Static Code Analysis",
+              "Code Quality Feedback", "Code Similarity Detection",
+              "Runtime Statistics", "Memory Usage Analysis",
+              "Plot Grading Support", "Student-Facing App",
+              "Instructor Grading App",
+              "Open Source", "Document-Level Assessment"),
+  autoharp = c("Yes", "Yes (AST)", "Yes", "Yes",
+               "Yes", "Yes", "Yes (manual)",
+               "Yes", "Yes", "Yes", "Yes"),
+  gradeR = c("Yes", "No", "No", "No",
+             "No", "No", "No",
+             "No", "No", "Yes", "Yes"),
+  gradethis = c("Yes", "No", "No", "No",
+                "No", "No", "Partial (ggcheck)",
+                "Yes", "No", "Yes", "No"),
+  ottr = c("Yes", "No", "No", "No",
+           "No", "No", "No",
+           "No", "No", "Yes", "Yes"),
+  testwhat = c("Yes", "No", "No", "No",
+               "No", "No", "No",
+               "No", "No", "Yes", "No")
+)
+
+knitr::kable(comparison_df, booktabs=TRUE,
+             caption = "Comparison of R autograding tools. A “Yes” indicates full support for the feature. Static Code Analysis refers to structural analysis of code beyond simple text matching. Document-Level Assessment indicates support for grading complete R Markdown or Quarto documents as coherent analyses.",
+             col.names = c("Feature", "autoharp", "gradeR", "gradethis",
+                          "ottr", "testwhat"),
+             align = c("l", rep("c", 5))) %>% 
+  latex_styling(font_size = 9, latex_options = c("hold_position"))
+```
+
+
+The rest of the paper is structured as follows: In Section
+[2](#sec-motivating-example), we introduce a motivating example -- a short
+assignment, two student submissions, and the aspects of these submissions that
+an instructor would want to assess. Next, in Section
+[3](#sec-typical-workflow), we use this example to describe the typical
+workflow that an instructor would follow when grading a set of assignments.
+This includes the three optional Shiny applications that the package ships with
+-- they make things easier for an instructor who is less familiar with command line
+operation. In Section [4](#sec-pkg-implementation), we cover the
+functions and classes in the package that make this workflow possible. We then
+highlight the limitations of the package in Section [5](#sec-limitations),
+before concluding the paper with a discussion in Section
+[6](#sec-discussion).
+
+# Motivating example {#sec-motivating-example}
+
+To illustrate how the \CRANpkg{autoharp} is used, we use a motivating example that
+comes with the package. The files needed to run this example can be found in
+the `examples/example-01` directory of the installed \CRANpkg{autoharp}. These
+components represent the typical materials used when applying the
+\CRANpkg{autoharp} in practice.
+
+```{r ex01_files, echo=TRUE}
+list.files(system.file("examples", "example-01", package = "autoharp"))
+```
+
+The folder contains:
+
+* 1 x question paper (`sample_questions_01.Rmd`),
+* 1 x solution template (`soln_template_01.Rmd`), and
+* 2 x sample student scripts (`qn01_scr_01.R` and `qn01_scr_02.R`) in the folder
+  `student_scripts`.
+
+## The assignment
+
+The question sheet for this example is as follows:
+
+---
+
+> Consider the following probability density function (pdf) over the support
+> $(0,1)$:
+
+> \begin{equation*}
+> f(x) =
+> \begin{cases}
+> 4x^3 & \text{if } 0 < x < 1 \\
+> 0 & \text{otherwise}
+> \end{cases}
+> \end{equation*}
+
+```{r me-rf-def, echo=FALSE}
+rf <- function(n) {
+  U <- runif(n)
+  X <- U^(1/4)
+  X
+}
+```
+
+> 1. Write a function called `rf`, that generates i.i.d. observations from this
+>    pdf. It should take in exactly one argument, $n$, that determines how many
+>    random variates to return. For instance:
+
+```{r me-run-rf, echo=TRUE}
+set.seed(33)
+rf(n = 5)
+```
+
+> 2. Now generate 10,000 random variates from this pdf and store them in a
+>    vector named `X`.
+> 3. Use base R to re-create the plot in Figure \@ref(fig:me-target-plot). It
+>    overlays the pdf on the histogram of generated values.
+
+> Your script *must* generate a function named `rf`, a vector named `X`, and
+> the following plot.
+
+```{r me-target-plot, fig.align='center', fig.cap='The pdf $f(x)$ is overlaid on a histogram of 10,000 values generated by rf().', out.width='55%', fig.pos='ht', fig.alt="Histogram of the 10,000 simulated values on the density scale, with bars rising from 0 to 1. A red curve for f(x) = 4x cubed follows the tops of the bars."}
+set.seed(33)
+X <- rf(1e4)
+x <- seq(0, 1, length.out = 100)
+hist(X, freq = FALSE, main = "Histogram and pdf")
+lines(x, 4*x^3, col = "red", lwd = 2)
+```
+
+---
+
+
+## Instructor goals
+
+Although the assignment is short, it is representative of the exercises we set
+in our introductory courses: students have to implement a simple algorithm, run
+it, and present the output. Suppose the instructor wishes to assess the
+following:
+
+1.  Does the script run from start to finish?
+2.  Is the number of formal arguments for `rf` equal to 1?
+3.  Is the length of the vector `X` equal to 10,000?
+4.  What are the mean and standard deviation of the values in the `X` vector?
+    * The theoretical mean and s.d. are 0.8 and 0.16 respectively.
+5.  Has a `for` loop been used within the function definition of `rf`?
+    * It shouldn't be used, because the required R operations are vectorised.
+6.  Is the histogram drawn on the density scale, i.e. has the `freq` argument
+    been set in the call to `hist()`?
+7.  Is the pdf correctly overlaid on the histogram, and is the plot
+    appropriately titled?
+
+Table \@ref(tab:me-goals) summarises how each of these goals is assessed with
+the \CRANpkg{autoharp}, along with a planned breakdown of marks for the assignment.
+Goals 1 to 4 can be assessed automatically, by running the student script and
+inspecting the objects that it creates. However, goal 4 is not a strict test:
+since the variates are random, the mean and s.d. of a student's `X` will never
+exactly match the theoretical values, and will match the model solution's only
+if students use the same seed and algorithm. In practice, we use these values
+as a flag -- if they are far from 0.8 and 0.16, the instructor inspects the
+student's implementation of `rf` manually. Goals 5 and 6 can also be assessed
+automatically, but they concern *how* the code was written, rather than what it
+produces. They require static code analysis. Goal 7 requires a human to look at
+the plot. In this case, the \CRANpkg{autoharp} does not grade the plot itself, but
+it collects the plots from all students so that they can be graded efficiently.
+
+```{r me-goals}
+goals_df <- data.frame(
+  Goal = c("1. Script runs from start to finish",
+           "2. rf takes exactly one argument",
+           "3. X has length 10,000",
+           "4. Mean and s.d. of X",
+           "5. No for loop within rf",
+           "6. freq argument set in hist",
+           "7. pdf correctly overlaid on histogram"),
+  Assessment = c("Automatic (execution)", "Automatic (output)",
+                 "Automatic (output)", "Automatic (output), then manual",
+                 "Automatic (static)", "Automatic (static)", "Manual"),
+  Marks = c(2, 1, 1, 2, 1, 1, 2))
+knitr::kable(goals_df, booktabs = TRUE,
+             col.names = c("Instructor goal", "How it is assessed", "Marks"),
+             align = c("l", "l", "c"),
+             caption = "Instructor goals for the motivating example, out of a total of 10 marks. Execution and output goals are assessed by running the student script; static goals are assessed by analysing the structure of the code without running it; manual goals are assessed by the instructor, with the help of the Grading App.") %>%
+  latex_styling(font_size = 9, latex_options = c("hold_position"))
+```
+
+## Student scripts
+
+There are two sample student submissions included in this example. Student 1
+(`qn01_scr_01.R`) has an almost-model solution:
+
+```
+rf <- function(n) {
+  U <- runif(n)
+  return(U^(1/4))
+}
+
+X <- rf(1e4)
+
+x_vals <- 0:1
+hist(X, freq=FALSE, main="Histogram and pdf")
+lines(x_vals, 4*x_vals^3, col="red", lwd=2)
+```
+
+The only mistake is in the third line from the bottom, where `x_vals` is
+assigned. As a result, the pdf is only evaluated at 0 and 1, and is drawn as a
+straight line rather than a curve. Student 2 (`qn01_scr_02.R`) has made a few
+more mistakes:
+
+```
+rf <- function(n) {
+  x <- c()
+  for(i in 1:n) {
+    x[i] <- (runif(1)/4)^(1/3)
+  }
+  return(x)
+}
+
+X <- rf(1e3)
+
+x_vals <- seq(0, 1, length=50)
+hist(X, main="Histogram and pdf")
+lines(x_vals, 4*x_vals^3 , col="red", lwd=2)
+```
+
+  * a `for` loop has been used within the function,
+  * the algorithm itself is wrong,
+  * the length of the `X` vector is wrong, and
+  * the histogram is drawn on the frequency scale, so the pdf is squashed
+    against the horizontal axis.
+
+Notice that both scripts run without error. The first student's mistake can
+only be spotted by looking at the plot, while some of the second student's
+mistakes can only be spotted by looking at the code.
+
+## What we need to grade these scripts {#sec-requirements}
+
+Grading even this small assignment, for a class of hundreds, places several
+requirements on an autograder. These shaped the design of the \CRANpkg{autoharp}.
+
+*Complete documents have to be executed.* Each student script has to be run
+from start to finish, and its output has to be kept for the instructor to
+review. The \CRANpkg{autoharp} uses the \CRANpkg{knitr} [@knitr1] package to render
+each script into an HTML document. It is easier for the instructor to review
+this format, if necessary, since it can incorporate both the code and output in
+a single document. As part of the assignments, student scripts may also need to
+read in local datasets, or write to output files. Hence the instructor has to
+control the *working directory* that each script is run in. The only
+impositions that the package prescribes are that students should mirror the
+instructor set-up with respect to data and output files, and that they should
+use relative paths in all their scripts.
+
+*Student code has to be isolated.* Objects in the instructor's R session, or in
+another student's script, should not interfere with the script being graded. If
+the student scripts were executed within the same R session as the grading
+code, a missing package in the student’s code might go unnoticed. For example,
+if the instructor had already loaded the required package, the student’s script
+would still run successfully. This would mask the error, whereas under proper
+isolation the script should fail to render due to the missing dependency. The
+\CRANpkg{autoharp} renders each student script in a separate R session, created with
+the \pkg{parallel} [@baseR] package. These sessions communicate with the
+instructor's session through sockets, so the \CRANpkg{autoharp} works identically 
+on all platforms that R runs on, including Windows.
+
+*Code structure has to be inspected.* Goals 5 and 6 cannot be assessed from the
+objects that a script creates. Student 2's `rf` returns a numeric vector, just
+like Student 1's. In this paper, static code analysis refers to tests on the
+structure of the code. These can be carried out without executing code. To
+assess such goals, the \CRANpkg{autoharp} parses each student
+script and represents every R expression in it as a tree. Tests can then be
+written to search these trees for particular functions, arguments or patterns.
+
+*Manual grading has to be supported.* Some goals, such as goal 7, are best left
+to the instructor. For these, the \CRANpkg{autoharp} aims to make manual grading
+quicker, by collecting the plots generated by each student in one place, and by
+saving the instructor's grades and comments in the same session as the
+automated results.
+
+These requirements are not met together by any of the tools in Table
+\@ref(tab:comparison-table), which is what motivated the development of the
+\CRANpkg{autoharp}. In Section [3](#sec-typical-workflow), we show how an
+instructor would use the \CRANpkg{autoharp} to grade the two student scripts above,
+and Section [4](#sec-pkg-implementation) explains how the package meets these
+requirements.
+
+# Typical workflow {#sec-typical-workflow}
+
+A typical workflow with the \CRANpkg{autoharp} consists of four main stages (see
+Figure \@ref(fig:typical-workflow-chart)): (1) preparation of grading templates,
+(2) distribution of assignments and collection of student submissions, (3)
+evaluation and diagnostics, and (4) instructor review, grading, and feedback.
+While the evaluation can be completed with a few lines of R code, the package
+ships with three \CRANpkg{shiny} [@shiny] applications that support the
+remaining stages. These applications are optional; every stage can also be
+carried out from the R console. The *Grading App* provides an
+instructor-facing interface for generating grading templates and evaluating
+submissions, the *Solution Checker* allows students to identify potential
+errors before submission, and the *Similarity App* helps instructors identify
+and examine similarities between student submissions. In the following
+subsections, we describe each stage of the workflow using the motivating
+example from Section [2](#sec-motivating-example).
+
+```{r typical-workflow-chart, echo=FALSE, fig.align='center', fig.cap='Overview of the assessment workflow supported by the \\CRANpkg{autoharp} and its companion Shiny applications.', out.width='95%', fig.pos='ht', fig.alt="Flow chart in four columns: preparation, distribution and submission, evaluation, and review and feedback. The model solution and assessment criteria go into the Grading App, which makes the template. The Grading App then evaluates the student submissions and gives correctness results, rendered outputs and plots for manual grading."}
+knitr::include_graphics("figures/typical_workflow.png")
+```
+
+## Preparation
+
+Instructors begin by preparing the assignment materials and deciding how
+student work will be assessed. This typically involves developing a question
+worksheet and a solution template. The solution template is an Rmd or qmd file
+with a special format. It contains code chunks that generate reference output
+(model solution objects) and expressions that assess if the student's code
+achieves the learning objectives for the assignment.
+
+In the case of our running example, the solution template contains six chunks.
+The very first one contains the model solution. It contains an
+implementation of `rf` and an expression that executes this function. These
+model answers can be used as a basis for comparison with the student-generated
+versions.
+
+````markdown
+`r ''````{r corr_solutions, echo=FALSE}
+rf <- function(n) {
+  U <- runif(n)
+  X <- U^(1/4)
+  X
+}
+X <- rf(1e4)
+```
+````
+
+The next five chunks contain code that will be executed once per student
+script. They contain custom R code that tests for correctness of
+student code. These chunks will be referred to as test chunks. The \CRANpkg{autoharp}
+recognises test chunks through the prefix `test` in the chunk name. This prefix
+can be changed through the `pattern` argument of `populate_soln_env()`.
+
+1.  The first test chunk loads \CRANpkg{rlang} [@rlang]. It is required since functions
+    from this package are used in subsequent chunks.
+
+````markdown
+`r ''````{r test00}
+library(rlang)
+```
+````
+
+2.  The next chunk tests that the student-generated version of `X` is equal in
+    length to the model solution `.X`. It also uses a function from
+    \CRANpkg{rlang} to check if the number of formal arguments in the
+    student-generated version of `rf` is equal to the number for the model
+    answer `.rf`. 
+
+    The `autoharp.objs` and `autoharp.scalars` are custom chunk options. The
+    former lists the model solution objects that are needed by the chunk. These
+    model objects are made available with a period prefix (e.g. `.X`), so as
+    not to clash with the student versions of the objects. The latter chunk
+    option indicates the names of scalar objects that should be reported (to
+    the instructor) at the end of execution.
+
+````markdown
+`r ''````{r test01, autoharp.objs=c("rf", "X"), autoharp.scalars=c("lenX", "lenfn")}
+lenX <- (length(X) == length(.X))
+lenfn <- (length(fn_fmls(rf)) == length(fn_fmls(.rf)))
+```
+````
+
+3.  The third test chunk computes the mean and standard deviation of the
+    student-generated `X` vector, storing them as the variables `mean.X` and 
+    `sd.X`.
+
+````markdown
+`r ''````{r test02, autoharp.scalars=c("mean.X", "sd.X")}
+mean.X <- mean(X)
+sd.X <- sd(X)
+```
+````
+
+4.  The fourth chunk performs a static code analysis. It checks if the
+    student's implementation of `rf` relies on a `for` loop. If this is indeed
+    the case, `for_loop` will be equal to `TRUE`. The variable `.myfilename` is 
+    special; it stores the name of the student script being tested. 
+
+    `rmd_to_forestharp()` is an \CRANpkg{autoharp} function that converts the R
+    expressions in a student script into a list of tree objects. Subsequently,
+    `fapply()` applies another \CRANpkg{autoharp} function (`detect_for_in_fn_def()`)
+    to each tree, to detect whether a `for` loop is used within the definition
+    of `rf`. Since `f1` contains one tree per expression, the `combiner_fn`
+    reduces the results for each expression into a single `TRUE` or `FALSE`.
+
+````markdown
+`r ''````{r test03, autoharp.scalars=c("for_loop")}
+f1 <- rmd_to_forestharp(.myfilename)
+for_loop <- fapply(f1, detect_for_in_fn_def, fn_name = "rf", combine = TRUE, 
+                   combiner_fn = function(x) any(unlist(x)))
+```
+````
+
+5.  The final chunk is similar to the fourth one. The difference is that it
+    applies `detect_fn_arg()` to assess if the function `hist()` has been
+    called with the argument `freq`. Note that it re-uses `f1`, which was
+    created in the previous chunk.
+
+````markdown
+`r ''````{r test04, autoharp.scalars=c("hist_freq_arg")}
+hist_freq_arg <- fapply(f1, detect_fn_arg, fn_name = "hist", arg = "freq",
+                        combine = TRUE,
+                        combiner_fn = function(x) any(unlist(x)))
+```
+````
+
+Table \@ref(tab:chunks-goals) maps each test chunk to the instructor goals in
+Table \@ref(tab:me-goals) that it assesses.
+
+```{r chunks-goals}
+chunks_df <- data.frame(
+  chunk = c("test01", "test02", "test03", "test04"),
+  scalars = c("lenX, lenfn", "mean.X, sd.X", "for_loop", "hist_freq_arg"),
+  goals = c("(2), (3)", "(4)", "(5)", "(6)"))
+knitr::kable(chunks_df, booktabs = TRUE,
+             col.names = c("Test chunk", "Scalars reported", "Instructor goals"),
+             align = c("l", "l", "c"),
+             caption = "Mapping from test chunks in the solution template to the instructor goals of the motivating example.") %>%
+  latex_styling(font_size = 9, latex_options = c("hold_position"))
+```
+
+Goal (1) does not require a test chunk, since the \CRANpkg{autoharp} records
+whether each script runs from start to finish. Goal (7) is assessed manually.
+
+For more information about the chunk options `autoharp.objs` and
+`autoharp.scalars`, the reader is referred to Section 1 (Key concepts)
+of the supplementary material. In order to inspect the
+structure of an R expression, the \CRANpkg{autoharp} defines a TreeHarp S4 object.
+For more details about this object and `fapply()`, the reader is referred to
+[TreeHarp S4 object](#sec-th-s4) in Section [4](#sec-pkg-implementation). More
+details about the structure of a solution template can be found in
+[Solution templates and `populate_soln_env()`](#sec-populate-soln-env), also in
+Section [4](#sec-pkg-implementation).
+
+When starting out with the \CRANpkg{autoharp}, it can be tricky to write a solution
+template. Hence the \CRANpkg{autoharp} provides help via the *Grading App*. The
+instructor-facing *Grading App* is a Shiny application with three tabs:
+*Template Generation*, *Autoharp Grading* and *Plot Grading*. When an
+instructor uploads an Rmd/qmd model solution (without any test chunks), the
+*Template Generation* tab executes the solution, identifies the objects
+created, and generates appropriate correctness checks based on the object
+types. These checks may cover properties such as object dimensions, values, and
+statistical properties. The full list of checks can be found in the 
+[*Grading App* package vignette](https://CRAN.R-project.org/web/packages/autoharp/vignettes/shiny_grading.html).
+
+```{r grading-app-template-generation, echo=FALSE, fig.align='center', fig.cap='The Template Generation tab of the Shiny grading application. The instructor only has to upload an Rmd/qmd that generates the model objects; the app generates an autoharp solution template that can be used for running a standard set of checks on the objects.', out.width='95%', fig.pos='ht', fig.alt="Screenshot of the Template Generation tab. The left panel has an upload button for the model solution and a box for the test chunk prefix. The right side has panels to select objects, preview the template, and read the list of tests for each object type."}
+knitr::include_graphics("figures/grading_app_v2a.png")
+```
+
+For the running example we have introduced, the automatically generated
+template would allow the instructor to check the number of arguments in `rf`
+and the length of the vector `X`. It would also compare the mean (and
+optionally, the standard deviation) of `X` with that of `.X`. However, since
+`X` is random, these comparisons would fail even for correct scripts. The
+instructor would therefore replace them with a chunk that only reports these
+values, such as `test02`. Custom static code checks such as those in 
+`test03` and `test04` will, however, have to be manually added.
+
+Figure \@ref(fig:grading-app-template-generation) contains a screenshot of the
+*Template Generation* tab. The remaining tabs will be discussed in subsequent
+subsections. 
+
+## Distribution and submission
+
+The instructor distributes the assignment as a PDF with any required data files,
+or through interactive learning exercises such as \CRANpkg{learnr} [@learnr]
+tutorials.^[The \CRANpkg{learnr} package allows instructors to embed
+interactive coding exercises within Shiny applications. Students can develop
+and execute their code interactively and download completed exercises as R
+Markdown documents for submission. Examples are available in the \CRANpkg{autoharp}
+package
+[GitHub repository](https://github.com/namanlab/autoharp/tree/main/examples).]
+Students complete the assignment and submit their work as R scripts, R
+Markdown, or Quarto documents. Since the \CRANpkg{autoharp} evaluates complete scripts
+rather than isolated code snippets, students are expected to ensure that their
+submissions execute from beginning to end, with the necessary packages loaded
+and file paths correctly specified.
+
+To help students identify potential problems before submission, instructors may
+optionally deploy the student-facing *Solution Checker*. This Shiny application
+allows students to upload their scripts and evaluate them against an
+assignment-specific grading template. As opposed to the other two Shiny
+applications that ship with the \CRANpkg{autoharp}, which can be run locally by
+the instructor on a desktop or a laptop, the *Solution Checker* needs to be
+deployed on a dedicated Shiny server. The complete set of instructions for
+configuring the application can be found in the corresponding
+[package vignette](https://CRAN.R-project.org/web/packages/autoharp/vignettes/shiny_soln_checker.html)
+for this application.
+
+Since students will be submitting code that will be *executed* on the
+server, the instructor needs to take precautions. The first is to ensure that
+the *Solution Checker* is not run as the privileged user. The second is to
+ensure that only students from the course have access to the application. This
+feature is already built into the application, since it requires a database of
+users who will be authenticated before they can access the application. This
+authentication is carried out using \CRANpkg{shinymanager} [@shinymanager].
+Finally, if possible, the instructor could situate the server behind a VPN,
+thus preventing complete and unfettered public access to the server.
+
+Once a script is uploaded, the results are presented through three tabs: 
+*Lint Check*, which highlights potential coding style issues; *HTML Check*, which
+displays the rendered script and its outputs including execution errors; and
+*Correctness Check*, which reports the outcomes of the configured tests
+(Figure \@ref(fig:solution-checker-ui1)). These diagnostics allow students to
+identify and address problems before formal assessment. 
+
+```{r solution-checker-ui1, echo=FALSE, fig.align='center', fig.cap='The Solution Checker interface. Students use the sidebar to upload their script. The script is rendered against the selected grading template. The output is displayed in three tabs: Lint Check, HTML Check and Correctness Check.', out.width='70%', fig.pos='ht', fig.alt="Screenshot of the Solution Checker. On the left, a student has uploaded qn01_scr_02.R. On the right, the Correctness Check tab shows run_status SUCCESS and TRUE for exists_rf and exists_X, followed by a summary of the checks."}
+knitr::include_graphics("figures/soln_checker_ui_03a.png")
+```
+
+The *Solution Checker* requires an \CRANpkg{autoharp} solution template. However, since
+the output is shown to the students, it should be a simplified version of the
+full template.  Here is a suggested template, applicable to the example we have
+been discussing. Note that it does not contain the model solution, so that the
+correct answers are never stored on the server that students have access to.
+
+````markdown
+`r ''````{r test00, autoharp.scalars=c("exists_rf", "exists_X")}
+exists_rf <- exists("rf", mode = "function")
+exists_X <- exists("X", mode = "numeric")
+```
+
+# Summary Output
+
+The following checks were conducted:
+
+1. Existence of a function named `rf`.
+2. Existence of a numeric vector named `X`.
+````
+
+The template merely checks for the existence of a function named `rf`, and a
+vector named `X`. Any text under a level-one heading titled "Summary Output"
+is copied to the *Correctness Check* tab, so that the instructor can describe
+the checks to the students in plain language. Figure
+\@ref(fig:solution-checker-ui1) displays the output from the
+*Solution Checker* when the above template is applied to the second student
+script `qn01_scr_02.R`.
+
+## Grading and evaluation {#sec-grading}
+
+After collecting student submissions, instructors evaluate them through the
+grading pipeline implemented in the \CRANpkg{autoharp}. In this subsection, we
+shall demonstrate this pipeline through the R console, before once again
+providing an overview of how the \CRANpkg{autoharp} Shiny applications can aid this
+part of the process. The first step is to load the paths to the solution
+template and the student scripts for the motivating example in this paper:
+
+```{r example-results1a, echo=TRUE}
+soln_fname <- system.file("examples", "example-01", "soln_template_01.Rmd", 
+                          package = "autoharp")
+stud_script_names <- list.files(system.file("examples", "example-01", 
+                                            "student_scripts", 
+                                            package = "autoharp"), 
+                                full.names = TRUE) 
+```
+ 
+The next step is to feed the solution template into the \CRANpkg{autoharp},
+generating an R environment containing the model objects, and a test script
+that will be run on student scripts.
+
+```{r example-results1b, echo=TRUE}
+s_env <- populate_soln_env(soln_fname)
+```
+ 
+The final step of the process is to call `render_one()` on the student scripts.
+This is the workhorse function of the \CRANpkg{autoharp}. It renders a single
+student script, and then runs the tests in the solution template against the
+objects the script creates and against its code. The \CRANpkg{autoharp} handles
+each student script in a new R process. In the code below, `lapply()` is used to
+apply `render_one()` to each script. The resulting output is then converted
+into a dataframe, which is displayed in Table \@ref(tab:example-results1d).
+
+```{r example-results1c, echo=TRUE}
+temp_dir <- tempdir()
+corr_out <- lapply(stud_script_names, render_one, out_dir = temp_dir, 
+                   knit_root_dir = temp_dir, soln_stuff = s_env)
+corr_df <- do.call("rbind", corr_out)
+```
+
+(ref:example-results-cap) Example evaluation results. Each row corresponds to a student submission. `run_status` indicates whether the script ran from start to finish, and `run_mem` records the memory used by the objects it created (in bytes). The remaining columns are the scalars defined in the test chunks of the solution template.
+
+```{r example-results1d, echo=FALSE}
+# run_time and the student scripts' random draws change from run to run, so the
+# first render saves its results and later renders (HTML and PDF) reuse them.
+results_file <- "example-results.rds"
+if (file.exists(results_file)) corr_df <- readRDS(results_file) else saveRDS(corr_df, results_file)
+corr_df %>%
+  select(-time_stamp) %>%
+  mutate(fname = basename(fname)) %>%
+  knitr::kable(booktabs = TRUE, digits = 2, 
+               caption = "(ref:example-results-cap)") %>%
+  latex_styling(latex_options = c("hold_position", "scale_down"))
+```
+
+Table \@ref(tab:example-results1d) already points to the mistakes made by
+Student 2. Their `X` vector has the wrong length (`lenX` is `FALSE`), and its
+mean and s.d. are far from the theoretical values. Hence goals 3 and 4 are
+flagged. The static code checks show that a `for` loop was used within `rf`
+(goal 5), and that `hist()` was called without the `freq` argument (goal 6). In
+contrast, Student 1 passes all the automated checks; their mistake only shows
+up in the plot.
+
+For more detailed information on the two functions
+`populate_soln_env()` and `render_one()`, the reader is referred to
+Section [4](#sec-pkg-implementation). These functions rely on concepts such
+as working directories, R environments and separate R processes. These concepts are
+further explained in Section 1 (Key concepts) of the supplementary material.
+
+The *Autoharp Grading* tab of the instructor-facing *Grading App* provides an
+interface for the grading part of the process. Instructors upload the grading
+template prepared earlier and specify the directory containing student
+submissions. The application executes each submission and applies tests defined
+in the grading template. The results are displayed in the same format as Table
+\@ref(tab:example-results1d), along with the HTML version of each student
+script. To support grading across multiple sessions, the
+*Grading App* allows instructors to save their progress and resume grading at a
+later time.
+
+Graphical outputs are graded separately through the *Plot Grading* tab of the
+*Grading App*. Instructors can browse the plots generated by each submission,
+and assign numerical marks with optional comments. In the motivating example,
+instructors can examine whether the histogram is correctly constructed and
+whether the theoretical pdf is appropriately displayed. This allows graphical
+outputs to be evaluated manually alongside the automated correctness checks
+(see Figure \@ref(fig:plot-grading-app)).
+
+```{r plot-grading-app, echo=FALSE, fig.align='center', fig.cap='The Plot Grading tab of the Grading App. The instructor steps through the students, views the plots generated by each script, and records a mark and comments. Here, the plot from the first student script is shown.', out.width='95%', fig.pos='ht', fig.alt="Screenshot of the Plot Grading tab. The left panel shows student qn01_scr_01.R, a mark of 1 and the comment pdf incorrectly plotted. The centre shows that student's histogram with a straight red line in place of the curve."}
+knitr::include_graphics("figures/plot_grading_app_v2.png")
+```
+
+The \CRANpkg{autoharp} also retains execution logs, which instructors can inspect
+when a submission fails. By default, `render_one()` writes these to the file
+`render_one.log` in the output directory; the `log_name` argument changes the
+file name. These logs help diagnose problems such as missing
+packages, incorrect file paths, undefined objects, and syntax errors. Table
+\@ref(tab:execution-logs1) provides examples of error messages and their
+possible causes to help instructors diagnose failures and determine whether
+they arise from student code or the execution environment.
+
+```{r execution-logs1, echo=FALSE}
+errors_df <- data.frame(error = c("cannot change working directory", 
+                                  "cannot open file ‘data/file.csv’", 
+                                  "could not find function ‘select’",
+                                  "duplicate chunk label ‘setup’",
+                                  "object ‘mariokart’ not found",
+                                  "unexpected end of input"),
+                        possible_cause = c("Use of hard-coded paths such as setwd() that do not exist in the grading environment", 
+                                           "Incorrect relative path, use of absolute path, or missing data files",
+                                           "Required package not loaded (e.g., dplyr)",
+                                           "Repeated chunk labels in R Markdown document",
+                                           "Required object not defined or named incorrectly",
+                                           "Incomplete code or missing parentheses"))
+knitr::kable(errors_df, booktabs = TRUE,
+             col.names = c("Error message", "Possible cause"),
+             align =  "l",
+             caption = "Examples of execution errors and their possible causes. These allow instructors to diagnose issues and interpret how a particular script behaved during evaluation.") %>%
+  latex_column_spec(2, width = "8cm") %>%
+  latex_styling(font_size = 9, latex_options = c("hold_position"))
+```
+
+As an optional step, instructors may use the *Similarity App* to identify
+similarities across student submissions. The application supports cosine
+similarity based on TF-IDF-weighted token frequencies, Jaccard similarity, and
+normalised edit-distance similarity. Instructors can inspect individual scripts
+and compare selected submissions side by side. It is critical for us to point
+out that high similarity does not prove plagiarism or inappropriate collaboration,
+particularly when students are working on the same assignment with common
+requirements. In our own courses, we use similarity scores as diagnostic
+indicators for further investigation rather than evidence of academic
+misconduct. Information on the *Similarity App* can be found in the
+corresponding 
+[package vignette](https://CRAN.R-project.org/web/packages/autoharp/vignettes/shiny_similarity.html).
+
+## Feedback and grades
+
+After evaluating the submissions, instructors review the results and assign
+grades according to the predefined assessment criteria and learning objectives.
+As shown in Figure \@ref(fig:feedback-and-grades), the results can be used in
+two ways: to provide feedback to individual students and to identify common
+difficulties across the cohort. While the \CRANpkg{autoharp} applies the configured
+evaluation criteria consistently across submissions, instructors retain control
+over how to interpret the results and use them in grading and feedback.
+
+```{r feedback-and-grades, echo=FALSE, fig.align='center', fig.cap='Feedback pathways supported by evaluation results from the \\CRANpkg{autoharp}, including student-level feedback and course-level insights.', out.width='70%', fig.pos='ht', fig.alt="Tree diagram. Autoharp evaluation results lead to student-level summaries, which feed into feedback and grades, and to cohort-level insights."}
+knitr::include_graphics("figures/typical_workflow2.png")
+```
+
+At the student level, the correctness checks provide a consistent basis for
+evaluating specific requirements across submissions, while the execution logs
+and rendered outputs allow instructors to investigate errors and inspect
+student work that requires further investigation. These results help
+instructors understand students' progress towards the learning objectives.
+Rather than simply reporting whether individual tests have been passed or
+failed, instructors can provide tailored feedback that acknowledges correct
+approaches, explains errors, and suggests improvements. 
+
+In our courses, we export the correctness dataframe (shown in Table
+\@ref(tab:example-results1d)) to Excel, and review it. Looking across the
+performance of all students, we add individualised comments for each
+student. For instance, in the motivating example, Student 1 correctly
+implements the simulation but plots the theoretical density as a straight line,
+while Student 2 uses an incorrect simulation algorithm and draws the histogram
+on the frequency rather than density scale. In conversations with students,
+they mentioned appreciating such targeted feedback. At this stage, it is also
+straightforward to assign or modify the marks that we have allocated for each
+question (see Table \@ref(tab:me-goals)). After consolidating comments and
+grades in the Excel file, we then distribute them to students via our course
+Learning Management System (LMS). Table \@ref(tab:me-marks) shows the resulting
+marks and comments for the two students in the motivating example.
+
+(ref:me-marks-cap) Marks and comments for the two student scripts. Columns (1) to (7) correspond to the instructor goals in Table \@ref(tab:me-goals), which also gives the maximum marks for each goal.
+
+```{r me-marks}
+marks_df <- data.frame(
+  fname = c("qn01_scr_01.R", "qn01_scr_02.R"),
+  g1 = c(2, 2), g2 = c(1, 1), g3 = c(1, 0), g4 = c(2, 0),
+  g5 = c(1, 0), g6 = c(1, 0), g7 = c(1, 0),
+  total = c(9, 3),
+  comment = c(
+    "Implementation of rf ok. pdf plot only uses two points. See solution.",
+    "rf implementation is incorrect. length of X is 1000 (incorrect). The for loop is not needed in rf. hist() needs to use freq = FALSE."))
+knitr::kable(marks_df, booktabs = TRUE,
+             col.names = c("Script", "(1)", "(2)", "(3)", "(4)", "(5)", "(6)",
+                           "(7)", "Total", "Comment"),
+             align = c("l", rep("c", 8), "l"),
+             caption = "(ref:me-marks-cap)") %>%
+  latex_column_spec(10, width = "4.4cm") %>%
+  latex_styling(font_size = 9, latex_options = c("hold_position"))
+```
+
+At the cohort level, evaluation results help instructors identify common
+learning difficulties. Patterns of failed tests and execution errors may point
+to concepts or programming practices that need further attention. These
+insights can inform immediate instructional adjustments, such as revisiting
+difficult concepts in subsequent classes. For instance, with reference to the
+motivating example, if we had found many students drawing the histogram on the
+frequency scale, as Student 2 did, we would emphasise the `freq = FALSE`
+argument in future iterations of the course. Over time, the results can also
+guide improvements in teaching materials and assessment criteria. In this way,
+the \CRANpkg{autoharp} supports not only consistent evaluation but also an ongoing
+feedback process that connects assessment results to instructional
+improvements.
+
+The package was initially designed for a course on visualisation, where students
+would learn to use R to explore data and generate plots. As such,
+the \CRANpkg{autoharp} contains a function to collate plots from all students,
+allowing for a fruitful in-class discussion after submission. The following
+command generates the HTML page shown in Figure \@ref(fig:me-thumbnails) for
+the motivating example. In fact, before developing the *Plot Grading* tab of the *Grading App*, we
+used these thumbnails (which can be clicked to expand into a larger plot) to
+grade plots. 
+
+```{r gen_thumbnails, echo=TRUE}
+generate_thumbnails(temp_dir, html_fname = "output.html",
+                    html_title = "Example", anonymise = TRUE)
+```
+
+```{r me-thumbnails, echo=FALSE, fig.align='center', fig.cap='The HTML page of thumbnails generated by generate\\_thumbnails() for the motivating example. The file names have been anonymised, and the link under each student\'s thumbnails opens the rendered HTML of that script.', out.width='70%', fig.pos='ht', fig.alt="Web page titled Example with two plot thumbnails, linked as File_Num_001 and File_Num_002. The first shows a histogram with a straight red line. The second shows a histogram on the frequency scale with a flat red line along the bottom."}
+knitr::include_graphics("figures/motivating_example_thumbnails_01.png")
+```
+
+
+# Package implementation {#sec-pkg-implementation}
+
+```{r ah-overview-1, fig.align='center', fig.cap='Overview of the autoharp grading process. The inputs are (1) a solution template and (2) student submissions.  The latter are either R scripts or Rmd/qmd documents. If there were $N$ student scripts, at the end of the process, the autoharp returns a dataframe with $N$ rows and a set of $N$ HTML files.', out.width='70%', fig.pos='ht', fig.alt="Diagram. A solution template and student submissions go into the autoharp package, which returns correctness output as an R dataframe and an HTML output for each submission."}
+knitr::include_graphics("figures/ah_overview_01.png")
+```
+
+Figure \@ref(fig:ah-overview-1) contains a high-level overview of grading with
+the \CRANpkg{autoharp}. To begin, the instructor prepares a solution template that 
+comprises the correct solution to the assignment, along with test code to assess 
+the student solutions. Next, the instructor collates the students' submissions, which 
+can be in the form of R scripts or Rmd/qmd documents. The \CRANpkg{autoharp} uses these two 
+inputs to generate:
+
+* One HTML output for each student script. This contains the output from running 
+  the student scripts, including any displayed tables and plots.
+* One row of a dataframe for each student script. This row contains information on
+  runtime statistics, memory usage, and the output of the test code from the 
+  solution template.  
+
+Grading rests on two functions. `populate_soln_env()` processes the
+instructor's solution template once, and `render_one()` processes a single
+student script against the output of `populate_soln_env()`. The subsection
+[Solution templates and `populate_soln_env()`](#sec-populate-soln-env) covers
+`populate_soln_env()` and the format of the solution template, and the
+[next subsection](#sec-render-one) covers `render_one()`. The subsections
+[TreeHarp S4 object](#sec-th-s4) and [`fapply`](#sec-fapply) then describe the
+TreeHarp class and the `fapply()` function, which together allow static code
+tests to be run on student scripts.
+
+
+## Solution templates and `populate_soln_env()` {#sec-populate-soln-env}
+
+The \CRANpkg{autoharp} relies on two objects for grading student scripts: 
+
+1. An R environment, containing reference (or model) objects that
+   student-generated ones can be compared to. This environment also contains
+   bookkeeping objects, such as `.myfilename` and `.scalars_to_keep`. 
+2. A test script, containing R code that will be executed in the context of
+   environments generated by rendering student scripts. This allows 
+   student-generated objects, such as functions and dataframes, to be
+   inspected.
+
+Both of these objects are returned by running `populate_soln_env()` on the
+assignment-specific solution template. In terms of the overall autoharp grading
+process, Figure \@ref(fig:ah-overview-2) establishes the first step: generating
+a test script and a solution environment from the solution template.  In this
+subsection, we discuss the format of the solution template along with the items in
+the solution environment.
+
+
+```{r ah-overview-2, fig.align='center', fig.cap='Populating the solution environment. The solution template must be an Rmd or Quarto document.  populate\\_soln\\_env() renders it, and extracts chunks with a specific label into an R script. Objects created while rendering are saved in an R environment.', out.width='80%', fig.pos='ht', fig.alt="Diagram. The solution template goes into populate_soln_env() inside the autoharp package, which returns a test script and a solution environment. The student submissions are not used at this step."}
+knitr::include_graphics("figures/ah_overview_02.png")
+```
+
+Figure \@ref(fig:soln-template-1) displays the structure of an \CRANpkg{autoharp}
+solution template, which must be an Rmd or Quarto document. The initial chunks
+are typical code chunks that generate model solution objects. The chunks that
+follow, indicated in yellow in the diagram, are known as "test" chunks. The
+labels of these chunks should be prefixed with a special name. By default, the
+\CRANpkg{autoharp} looks for labels beginning with `test`. In addition, these chunks
+can also specify the `autoharp.objs` and `autoharp.scalars` options.
+
+```{r soln-template-1, fig.align='center', fig.cap='Solution template structure. Initial chunks are normal R code. Chunks with a specific prefix are copied out into a test script. Chunks may contain autoharp hooks.', out.width='20%', fig.pos='ht', fig.alt="A solution template drawn as a stack of blocks: a YAML header at the top, then normal Rmd chunks, then two yellow chunks that run with student objects."}
+knitr::include_graphics("figures/soln_template_diagram.png")
+```
+
+As described in Section 1 (Key concepts) of the supplementary material, the `autoharp.objs` hook
+determines which objects, generated in the earlier non-test chunks, should be
+copied out into the solution environment. If the `autoharp.scalars` hook is set,
+the names in this vector are concatenated in a vector named `.scalars_to_keep`
+in the solution environment. This namelist of scalars is used to determine what
+values to write to the correctness output.
+
+Finally, `populate_soln_env()` copies out the test chunks, wraps them in `try`
+expressions, and saves them to an R script with a temporary filename. This
+script will be run using `source()` in the student environment within
+`render_one()`. The complete test script for the motivating example in this
+paper can be found in Section 3 (Motivating example) of the supplementary material.
+
+This is the complete signature for `populate_soln_env()`:
+
+```{r soln-template-4}
+args(populate_soln_env)
+```
+
+1. `soln_fname`: Refers to the path to the solution template.
+2. `pattern`: A character string that denotes the prefixes differentiating test
+   chunks from normal chunks (see Figure \@ref(fig:soln-template-1)).
+3. `knit_root_dir`: The directory to use as the working directory when knitting
+   the solution template.
+4. `render_only`: This is a Boolean variable. If TRUE, the Markdown version of
+   the solution template, which includes the output of code chunks, is returned.
+   This is useful for debugging when `populate_soln_env()` fails. It is to be used
+   in conjunction with `output`.
+5. `output`: A path to indicate where the Markdown version output should be
+   saved.
+6. `dummy`: A Boolean variable. If TRUE, an empty environment and a test script
+   without a single test chunk are returned. This is useful when we only wish to 
+   render student scripts, without any tests. If TRUE, all other arguments are 
+   ignored.
+
+Creating the solution template can be tricky. One has to remember that, when
+extracted, the test chunks should constitute a complete script on their own.
+This implies that if the instructor wishes to use functions from a particular
+package in the testing code, the statement loading that package has to be
+present in one of the preliminary test chunks. The \CRANpkg{autoharp} 
+[GitHub repository](https://github.com/namanlab/autoharp/tree/main/examples)
+contains several examples of templates. These directories include the assignment
+paper, solution template and sample student scripts.
+
+## `render_one()` {#sec-render-one}
+
+```{r ah-overview-3, fig.align='center', fig.cap='Rendering student scripts. The inputs to render\\_one() are student scripts, and the outputs from populate\\_soln\\_env(). First, student scripts are executed and converted to HTML form. Next, the function copies objects from the solution environment into student ones. Finally, the test script is executed in the student environment, generating correctness output.', out.width='80%', fig.pos='ht', fig.alt="Diagram. Student submissions go into render_one(), which renders each one to HTML and creates a student environment (step 1). The test script and solution objects are copied into that environment (step 2), and running the tests gives the correctness output (step 3)."}
+knitr::include_graphics("figures/ah_overview_04.png")
+```
+
+As the name suggests, `render_one()` works on a single student script at a time.
+Figure \@ref(fig:ah-overview-3) provides an overview of how `render_one()` takes
+(1) a single student script, and (2) the output from `populate_soln_env()` to
+generate a set of correctness statistics as a dataframe.
+
+To begin, the student script is rendered to HTML, using the `knitr` engine, in
+a new R process. Objects generated by the student code are stored in a new 
+environment specific to the student. Next, model objects from the solution
+environment, along with bookkeeping items such as `.scalars_to_keep`, are copied
+into the student environment. The test script is then executed using
+`source()`, in the context of the student environment. This generates the
+\CRANpkg{autoharp} scalars particular to this student. Finally, these scalars, along with
+runtime stats, are written to a dataframe with one row, which is then returned.
+The complete signature for `render_one()` is:
+
+```{r render-one-2}
+args(render_one)
+```
+
+1. `rmd_name`: Refers to the name of the student script to be graded. The file 
+   can be an R script or an Rmd/qmd file.
+2. `out_dir`: The directory where the rendered HTML output will be stored. This
+   is also the location where student-generated plots will be saved. If it does 
+   not already exist, it will be created.
+3. `knit_root_dir`: Similar to the argument `knit_root_dir` for
+   `populate_soln_env()`, this will be used as the working directory when
+   knitting the student script.
+4. `log_name`: The name of the log file that records the status of each
+   student script graded. It is created in `out_dir`, and defaults to
+   `render_one.log`.
+5. `soln_stuff`: This must be an object that is the output of
+   `populate_soln_env()`. The solution environment and test script from this
+   object will be used in the grading.
+6. `max_time_per_run`: This denotes the time in seconds after which the
+   rendering will abort, with a default of 120 seconds. Without such a limit,
+   student scripts that enter an infinite loop would cause the \CRANpkg{autoharp}
+   to stall.
+7. `permission_to_install`: If TRUE, and a student uses a package that is not 
+   already installed on the grading workstation, then the \CRANpkg{autoharp} will
+   attempt to install the package.
+
+## TreeHarp S4 object {#sec-th-s4}
+
+Within the \CRANpkg{autoharp}, the TreeHarp S4 class is used to represent an R
+expression. It can then be manipulated in several ways in order to perform
+static code analysis of student submissions. The TreeHarp constructor uses the 
+\CRANpkg{lintr} [@lintr] package to parse expressions before converting them into a
+tree. 
+
+To understand the elements in a TreeHarp, let us consider the use of a simple
+expression. Suppose we fit a linear model to variables in a dataset. To create
+a TreeHarp object from an expression, we provide the expression together with
+the `quote_arg = TRUE` argument.
+
+```{r th-example-1, echo=TRUE}
+tree1 <- TreeHarp(quote(lm(y ~ x1 + x2, data = mydata)), quote_arg = TRUE)
+```
+
+TreeHarp objects have an associated plot method for visualisation of the
+expression. This method relies on the plotting functions from the
+\CRANpkg{igraph} [@igraph1; @igraph2; @igraph3] package.  The full set of
+parameter options from \CRANpkg{igraph} can be utilised when plotting TreeHarp
+objects. Figure \@ref(fig:th-example-1-plot) displays the visualisation of the
+`tree1` object created earlier, with functions distinguished by colour.
+
+```{r th-example-1-plot, echo=TRUE, fig.align='center', fig.cap='Example TreeHarp object. The figure demonstrates the plot method for TreeHarp objects. A TreeHarp object stores information about the type of each node as well.', out.width='55%', fig.pos='ht', fig.alt="Tree with lm at the top. Its two children are the tilde of the formula and the argument data. The tilde has children y and +, and + has children x1 and x2. The node data has one child, mydata. The function calls lm, tilde and + are filled in orange."}
+plot(tree1, vertex.size = 30, asp = 0.6, vertex.color = tree1@nodeTypes$call_status)
+```
+
+```{r lobstr-ascii}
+if (knitr::is_latex_output()) options(lobstr.fancy.tree = FALSE)
+```
+
+The same expression can be displayed with `ast()` from the \CRANpkg{lobstr}
+package [@lobstr], which @wickham2019advanced uses to illustrate abstract syntax trees:
+
+```{r th-lobstr, echo=TRUE}
+lobstr::ast(lm(y ~ x1 + x2, data = mydata))
+```
+
+`ast()` is built for display: it prints the tree as text. A TreeHarp stores the
+tree as an object, with numbered nodes, an adjacency list and a table of node
+types, so that the tree can be queried and modified through the methods
+described below. The two also treat named arguments differently. `ast()` prints
+`data = mydata` as a single leaf, while a TreeHarp creates a node for the
+formal argument `data`, with `mydata` as its child. This is what allows a
+helper such as `detect_fn_arg()` to check whether a particular argument was
+supplied (see chunk `test04` of the solution template in Section
+[3](#sec-typical-workflow)). Base R's
+`getParseData()` provides a further alternative, but it works at the level of
+parse tokens, and records parentheses, wrapper expressions and source positions
+that these tests do not need.
+
+### Slots
+
+TreeHarp objects are usually created from R expressions. Like other S4 objects,
+a TreeHarp object stores its data in named components called slots, which can
+be accessed with `@` or `slot()`. There are four slots in a TreeHarp object.
+
+- **`adjList`**: An adjacency list representing the tree structure of the code,
+  with nodes labelled in breadth-first search (BFS) order. Each edge is
+  recorded only under its parent, and terminal nodes (leaves) have `NULL`
+  entries.
+
+- **`nodeTypes`**: A dataframe automatically populated when the object is
+  constructed from an R language object, identifying each node as a function
+  call, formal argument, or actual argument (an R object). Its columns record
+  the node `id`, `name`, `call_status`, `formal_arg`, and `depth`. The
+  \CRANpkg{autoharp} provides `get_node_types()` to retrieve this information.
+
+- **`call`**: Stores the original expression used to construct the
+  `TreeHarp` object, allowing it to be executed later.
+
+- **`repr`**: Stores a string representation of the object. If the original
+TreeHarp object has been modified, then it may not be a proper R expression, so
+this slot stores the best representation of it. This slot is used when the
+object is printed, or when `show()` is called on the S4 object.
+
+
+### TreeHarp methods
+
+As we have already demonstrated in Figure \@ref(fig:th-example-1-plot), the plot
+method exists for this class. These are the other S4 methods defined for the
+TreeHarp class:
+
+* `length`: returns the number of nodes.
+* `names`: returns the node names.
+* `get_parent_id`: returns the parent id of a node.
+* `get_child_ids`: returns the ids of the children of a node.
+* `get_node_types`: returns the nodeTypes slot from a TreeHarp object.
+* `get_adj_list`: returns the adjacency list slot from a TreeHarp object.
+
+The [TreeHarp vignette](https://CRAN.R-project.org/web/packages/autoharp/vignettes/treeharp_class.html) contains a list of
+additional functions for manipulating TreeHarp objects.
+
+## `fapply` {#sec-fapply}
+
+R expressions in student scripts can be converted to TreeHarp objects. However,
+student scripts contain multiple expressions; hence the \CRANpkg{autoharp} provides
+functionality through `fapply()` to process collections of expressions. It
+works on ForestHarp objects.
+
+A ForestHarp is a loosely defined idea, in the sense that there is no such S4
+class defined. However, it is utilised fairly commonly when dealing with script
+submissions from students. The precise definition is that it is a list of
+TreeHarp objects, and an accompanying set of line numbers corresponding to
+these expressions in the original student script. A ForestHarp object is best
+created using the `rmd_to_forestharp()` function.
+
+```{r fh1, echo=TRUE}
+stud_script_path <- system.file("examples", "example-01", "student_scripts", 
+                                "qn01_scr_02.R", package = "autoharp")
+f1 <- rmd_to_forestharp(stud_script_path)
+str(f1, max.level = 2)
+```
+
+If `rmd_to_forestharp()` parses the file successfully, it returns a named list
+with two components: `forest`, a list containing one TreeHarp object for each
+of the five expressions in the script, and `line_nums`, the line on which each
+expression begins. The argument `max.level = 2` only limits how deeply `str()`
+prints the list, so that the contents of each TreeHarp object are not shown.
+To work with such lists, the \CRANpkg{autoharp} provides `fapply()`, for
+applying functions to ForestHarp objects, and then combining them back together
+again. The function `fapply()` takes inspiration from the family of apply
+functions within R. The signature for `fapply()` is:
+
+```{r fapply-args}
+args(fapply)
+```
+
+1. `fharp`: This must be a ForestHarp object. The best way to generate this is to use
+   `rmd_to_forestharp()`.
+2. `TFUN`: This must be a function that takes in a TreeHarp object as its first
+   argument. We refer to such a function as a `forestharp-helper`. The
+   \CRANpkg{autoharp} provides several such functions, but the instructor can 
+   easily write their own to test a specific aspect of the code structure.
+   This function will be applied to each TreeHarp object in `fharp`.
+3. `combine`: A Boolean variable. If `FALSE`, the output of the calls to `TFUN`
+   will be returned in a list. If `TRUE`, then `combiner_fn` can be used to
+   specify a function that will simplify or combine the output into a simpler
+   format. This is usually used to summarise the document-level output into a scalar.
+4. `combiner_fn`: A function that takes in a list and processes it to return a  
+   meaningful summary of the set of `TFUN` calls to each TreeHarp in `fharp`.
+5. `...`: These can be used to specify additional arguments to `TFUN`.
+
+
+In Section 2 (Forestharp helpers) of the supplementary material, we list the forestharp helpers that are present
+in the \CRANpkg{autoharp}. For now, we demonstrate the use of `fapply()` through an
+example.
+
+### Example: Counting the number of `for` loops
+
+Suppose that we wish to count the number of times a `for` loop was used in
+the whole script. Then this would do the trick:
+
+```{r fh2-num-for-loops, echo=TRUE}
+fapply(f1, count_fn_call, pattern = "^for$")
+```
+
+`count_fn_call()` is a ForestHarp helper function. `fapply()` applies it to each
+TreeHarp object in the list, and then combines that output into a scalar. By
+default, it combines them by taking the sum. However, it is possible to specify
+a custom combining function, through the `combiner_fn` argument. 
+
+To return the uncombined list, we can use the following command:
+
+```{r fh4-uncombined_list, echo=TRUE}
+fapply(f1, count_fn_call, pattern = "^for$", combine = FALSE)
+```
+
+The atomic approach adopted by the \CRANpkg{autoharp} allows the instructor to check a
+wide variety of features about the students' code: they only have to write a
+function that takes in a TreeHarp object and returns the output they want.
+`fapply()` gives them the option to combine the output from each TreeHarp object
+in whichever way they choose.
+
+
+# Limitations {#sec-limitations}
+
+The \CRANpkg{autoharp} is best suited to assignments with well-defined requirements and expected outputs. Its checks rely on instructors specifying, in advance, the variables, objects, functions, or other outputs that students are expected to produce. This makes it less suitable for open-ended projects. Effective use requires instructors to define clear conventions for students to follow regarding the names and structure of required objects.
+
+Within such assignments, static tests examine code as written rather than its behaviour at run time. For example, a check for `hist()` does not recognise an indirect call such as `h <- hist; h(X)`. Similarly, `test04` in the motivating example only checks that the `freq` argument was supplied, not that it was set to `FALSE`; a stricter test would have to inspect the value of the argument. Plots and narrative content in R Markdown and Quarto documents are not assessed automatically; they are left to the instructor.
+
+Likewise, the similarity checks in the \CRANpkg{autoharp} are intended as screening tools rather than definitive assessments. Similarity scores compare the tokens or raw text of scripts within a submission folder and may be affected by formatting. Scores can also be high for short or tightly specified tasks with few reasonable solutions, and the comparisons cannot identify code originating outside the submitted files, including from the web or generative AI tools. The checks therefore highlight submissions that may merit closer inspection, and judgements about collaboration or misconduct should remain with the instructor.
+
+Finally, student code is executed in an isolated R session but still interacts with the underlying computing environment. The \CRANpkg{autoharp} checks for `system` calls before executing a student script, and does not run scripts that contain them, but this does not prevent all harmful code. For this reason, the \CRANpkg{autoharp} is best used in an appropriately restricted environment, such as a dedicated user account, virtual machine, or container, particularly for the Solution Checker.
+
+# Discussion {#sec-discussion}
+
+In this paper, we have introduced the \CRANpkg{autoharp} package. It can be used by
+educators to grade student submissions that are in the form of R scripts, R
+Markdown or Quarto documents. The package is available on CRAN. Unlike other
+autograders, the package is built on the principle of requiring students to
+write complete and reproducible documents. In order to utilise the package, the
+instructor will need to prepare a solution template containing the desired tests
+to be run on student code. The package defines an S4 class to represent R
+expressions as a tree; this allows for custom tests to be written to inspect
+code structure. Further examples demonstrating the format of the solution
+template, along with test cases that capitalise on the TreeHarp S4 class, can be
+found in the
+[GitHub repository](https://github.com/namanlab/autoharp/tree/main/examples) of
+the \CRANpkg{autoharp}; these do not ship with the package.
+
+The package also contains three Shiny applications to make the grading process
+easier. A grading application allows the instructor to run the \CRANpkg{autoharp} with a
+few clicks. The similarity application highlights groups of submissions
+that are highly similar, for the instructor to inspect. Finally, a solution checker allows
+students to verify if their code generates the appropriate objects. By combining
+automated evaluation with instructor review, the \CRANpkg{autoharp} supports
+consistent assessment across student submissions in large classes, and allows
+instructors to provide individualised feedback and identify common learning
+difficulties.
+
+For future work, it will be worthwhile to develop a set of Docker images
+[@boettiger2017introduction] that run the \CRANpkg{autoharp} applications under
+reduced privileges. Such containers would allow grading to be scaled up as
+necessary, while protecting the host machine from malicious code.
