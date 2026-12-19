@@ -9,22 +9,22 @@ library(crossfit)
 cap_fold_allocation <- if (knitr::is_latex_output()) {
   paste(
     "Fold allocation modes in crossfit. The same method is executed under three fold allocation modes.",
-    "target denotes the user-defined target functional (the final quantity computed), and",
+    "\\texttt{target} denotes the user-defined target functional (the final quantity computed), and",
     "\\texttt{nui 1}/\\texttt{nui 2} denote two required nuisance models;",
     "the arrow \\texttt{nui 2} \\(\\to\\) \\texttt{nui 1} indicates a nuisance-of-nuisance dependency.",
     "Top: nuisance dependency structure and node-specific training widths (\\texttt{train\\_fold} = number of folds used to train each nuisance).",
-    "Bottom: for \\texttt{K=5}, the panel where the target is evaluated on fold 1 (blue) is shown.",
+    "Bottom: for \\texttt{K = 5}, the panel where the target is evaluated on fold 1 (blue) is shown.",
     "Colored cells indicate the training folds used to fit each nuisance instance in that panel.",
     "\\texttt{nui 2 bis} is a duplicated copy of \\texttt{nui 2} used only in Independence mode."
   )
 } else {
   paste(
     "Fold allocation modes in crossfit. The same method is executed under three fold allocation modes.",
-    "target denotes the user-defined target functional (the final quantity computed), and",
+    "<code>target</code> denotes the user-defined target functional (the final quantity computed), and",
     "<code>nui 1</code>/<code>nui 2</code> denote two required nuisance models;",
     "the arrow <code>nui 2</code> \u2192 <code>nui 1</code> indicates a nuisance-of-nuisance dependency.",
     "Top: nuisance dependency structure and node-specific training widths (<code>train_fold</code> = number of folds used to train each nuisance).",
-    "Bottom: for <code>K=5</code>, the panel where the target is evaluated on fold 1 (blue) is shown.",
+    "Bottom: for <code>K = 5</code>, the panel where the target is evaluated on fold 1 (blue) is shown.",
     "Colored cells indicate the training folds used to fit each nuisance instance in that panel.",
     "<code>nui 2 bis</code> is a duplicated copy of <code>nui 2</code> used only in Independence mode."
   )
