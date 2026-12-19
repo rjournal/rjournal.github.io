@@ -352,8 +352,8 @@ if (thunnus_benchmark) {
 options(dplyr.summarise.inform = FALSE)
 
 # Fig. 4. Benchmark for neighbor searches ----
-palette <- c("#cecece", "#a559aa", "#59a89c", "#f0c571", "#e02b35", "#082a54")
-names(palette) <- c("kd-tree", "Brute-force", "local kd-trees", "k_max estimation", "spThin", "enmSdmX")
+palette <- c("#E69F00", "#56B4E9", "#009E73", "#FFD92F", "#0072B2", "#D55E00")
+names(palette) <- c("local kd-trees", "Brute-force" , "k_max estimation", "kd-tree", "spThin", "enmSdmX")
 
 # Neighbor search results
 load("../data/csr_neighbor_results.RData")
@@ -378,6 +378,7 @@ plot_results <- function(data, metric = "time_sec", y_label = "Execution Time (s
                       labels = c("Brute-force", "kd-tree", "local kd-trees", "k_max estimation", "spThin", "enmSdmX")),
       thin_dist = factor(thin_dist, levels = c(1, 10))
     ) %>%
+    arrange(method == "k_max estimation") %>%
     ggplot(aes(x = n_points, y = mean, color = method, shape = thin_dist)) +
     geom_line() +
     geom_point(size = 3) +
@@ -427,7 +428,7 @@ p4c <- multithread_neighbor_results %>%
   ) %>%
   ggplot(aes(x = n_cores, y = mean, fill = as.factor(thin_dist))) +
   geom_bar(stat = "identity", position = "dodge") +
-  scale_fill_manual(values = c("#e34049", "#203f65")) +
+  scale_fill_manual(values = c("#D55E00", "#0072B2")) +
   xlab("Number of threads") +
   ylab("Execution time (sec)") +
   labs(fill="Thinning distance (km)") +
@@ -479,7 +480,7 @@ cluster_thinning_results$data_type <- "Clustered"
 mix_thinning_results$data_type <- "Mix"
 
 p5a <- plot_results(bind_rows(csr_thinning_results, cluster_thinning_results, mix_thinning_results), "peak_RAM_MB", "Peak RAM (MB)")
-p5b <- plot_results(bind_rows(csr_thinning_results, cluster_thinning_results, mix_thinning_results), "time_sec", "Execution Time (sec)")
+p5b <- plot_results(bind_rows(csr_thinning_results, cluster_thinning_results, mix_thinning_results), "time_sec", "Execution time (sec)")
 
 p5 <- ggarrange(
   p5a,
