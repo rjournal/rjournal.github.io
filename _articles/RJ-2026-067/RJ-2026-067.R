@@ -33,7 +33,9 @@ df <- data.frame(
 knitr::kable(
   df,
   caption = "Comparison of selected R and Stata software implementations for panel models.",
-  align = c("l","c", "c", "c", "c", "c")
+  align = c("l","c", "c", "c", "c", "c"),
+  booktabs = TRUE,
+  linesep = ""
 )
 
 
@@ -48,7 +50,7 @@ data(banana)
 str(banana)
 
 
-## ----banana descriptive, echo = TRUE------------------------------------------
+## ----banana descriptive, echo = TRUE, out.width = "100%", fig.align = "center"----
 library(ggplot2)
 
 # Plot bioimpedance time series for all bananas, 
@@ -83,7 +85,9 @@ knitr::kable(
   df,
   caption = paste0("List of input variables of functions ", cap_code("ptm2"),
                    " and ", cap_code("ptm3"), "."),
-  escape = FALSE
+  escape = FALSE,
+  booktabs = TRUE,
+  linesep = ""
 )
 
 
@@ -225,7 +229,8 @@ knitr::kable(
                    " without linearity test, normalized to the baseline configuration (n,T)=(20,20)."),
   booktabs = TRUE,
   align = "lccccc",
-  escape = FALSE
+  escape = FALSE,
+  position = "H"
 )
 
 
