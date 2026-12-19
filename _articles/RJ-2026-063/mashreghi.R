@@ -50,10 +50,14 @@ df <- data.frame(
                  "WR","WOR"),
   check.names = FALSE, stringsAsFactors = FALSE)
 
+cite_t <- function(key) {
+  if (knitr::is_latex_output()) sprintf("\\citet{%s}", key) else sprintf("@%s", key)
+}
+
 knitr::kable(df, 
-  col.names = c("Design","Family","Bootstrap Method","Resampling"),
+  col.names = c("Design","Family","Bootstrap method","Resampling"),
   
-  caption = "Bootstrap methods implemented in \\CRANpkg{bootsurv} by family, sampling design, and resampling scheme. Pseudo-pop: pseudo-population; Boot weight: bootstrap weight; WR: with replacement; WOR: without replacement; WR (Bernoulli): with-replacement resampling carried out through Bernoulli selection; distribution: the weight adjustments are drawn from a distribution rather than by resampling. Under the two-stage cluster design, the method of Chauvet (2007) also allows conditional Poisson sampling and that of Rao, Wu and Yue (1992) also allows IPPS sampling at the first stage.",
+  caption = paste0("Bootstrap methods implemented in \\CRANpkg{bootsurv} by family, sampling design, and resampling scheme. Pseudo-pop: pseudo-population; Boot weight: bootstrap weight; WR: with replacement; WOR: without replacement; WR (Bernoulli): with-replacement resampling carried out through Bernoulli selection; distribution: the weight adjustments are drawn from a distribution rather than by resampling. Under the two-stage cluster design, the method of ", cite_t("Chauvet:2007"), " also allows conditional Poisson sampling and that of ", cite_t("Rao:Wu:Yue:1992"), " also allows IPPS sampling at the first stage."),
   booktabs = TRUE,
   escape = FALSE,
     linesep = c(
@@ -96,32 +100,32 @@ data(data_samp_stclust, package = "bootsurv")
 
 ## ----eval=TRUE, echo=TRUE-----------------------------------------------------
 # SRSWOR - Booth-Butler-Hall for the population total
-population.size<- nrow(data_pop)
-R.pop<- 5
-R.samp<- 100
-boot.BBH<- pseudopop.boot.stsrs(data_samp_srs, population.size, R.pop, R.samp)
+population.size <- nrow(data_pop)
+R.pop <- 5
+R.samp <- 100
+boot.BBH <- pseudopop.boot.stsrs(data_samp_srs, population.size, R.pop, R.samp)
 boot.BBH$boot.var
 
 # SRSWOR - Rao-Wu for the population mean
-R<- 500
-boot.RW<- direct.boot.stsrs(data_samp_srs, population.size, R,
-                            parameter="mean")
+R <- 500
+boot.RW <- direct.boot.stsrs(data_samp_srs, population.size, R,
+                             parameter = "mean")
 boot.RW$boot.var
 
 head(boot.RW$boot.statistic)
 
 # SRSWOR - Chipperfield-Preston for the population median
-boot.CP<- boot.weights.stsrs(data_samp_srs, population.size, R,
-                             parameter="median",
-                             bootstrap.method="Chipperfield.Preston")
+boot.CP <- boot.weights.stsrs(data_samp_srs, population.size, R,
+                              parameter = "median",
+                              bootstrap.method = "Chipperfield.Preston")
 boot.CP$boot.var
 
 head(boot.CP$boot.sample[[1]]$bootstrap.weight)
 
 # STSRSWOR - Rao-Wu-Yue for the population total
-population.size.st<- as.vector(table(data_pop_st$stratum))
-boot.RWY.st<- boot.weights.stsrs(data_samp_stsrs, population.size.st, R=1000,
-                                 stratum = "stratum")
+population.size.st <- as.vector(table(data_pop_st$stratum))
+boot.RWY.st <- boot.weights.stsrs(data_samp_stsrs, population.size.st,
+                                  R = 1000, stratum = "stratum")
 boot.RWY.st$boot.var
 
 
@@ -168,7 +172,7 @@ SE(svytotal(~ study.variable, design = svrep.boot.stsrs))^2
 
 
 ## ----eval=TRUE, echo=TRUE-----------------------------------------------------
-# SRSWOR/SRSWOR - Funaoka et al for the population total
+# SRSWOR/SRSWOR - Funaoka et al. for the population total
 no.cluster <- length(unique(data_pop_clust$cluster))
 cluster.size <- table(data_pop_clust$cluster)[unique(data_samp_clust$cluster)]
 R <- 500
@@ -178,7 +182,7 @@ boot.Fu$boot.var
 
 # SRSWOR/SRSWOR - Rao-Wu-Yue for the population median
 boot.RWY <- boot.twostage(data_samp_clust, no.cluster, cluster.size, R,
-                         parameter = "median")
+                          parameter = "median")
 boot.RWY$boot.var
 
 head(boot.RWY$boot.statistic)
@@ -196,7 +200,7 @@ for (h in 1:L) {
                        [data_samp_stclust$stratum == h])])
 }
 boot.Pr.st <- boot.twostage(data_samp_stclust, no.cluster.stclust,
-                             cluster.size.st, R=1000, stratum = "stratum",
+                             cluster.size.st, R = 1000, stratum = "stratum",
                              bootstrap.method = "Preston")
 boot.Pr.st$boot.var
 
@@ -254,9 +258,11 @@ boot.BMM <- direct.boot.stsrs(data_samp_srs, population.size, R,
 
 # The replicate weights from boot.replicates reproduce 
 # the direct.boot.stsrs bootstrap variance estimate
-c(var(apply(boot.replicates(boot.BMM), 2, function(w) sum(w * y))), boot.BMM$boot.var)
+c(var(apply(boot.replicates(boot.BMM), 2, function(w) sum(w * y))),
+  boot.BMM$boot.var)
 
-# SRSWOR - Pseudo-population method of Booth-Butler-Hall for the population total
+# SRSWOR - Pseudo-population method of Booth-Butler-Hall
+# for the population total
 # The variance is formed over the two nested levels of the pseudo-pop procedure
 boot.BBH <- pseudopop.boot.stsrs(data_samp_srs, population.size,
                                  R.pop = 5, R.samp = 100)
@@ -278,7 +284,8 @@ var(apply(rep.weights, 2, function(w) sum(w[domain] * y[domain])))
 var(apply(rep.weights, 2, function(w) sum(w[domain] * y[domain]) / sum(w * y)))
 
 # Bootstrap variances for multiple study variables simultaneously
-# x-values are generated for illustration and linked to the sample through the unit id
+# x-values are generated for illustration and linked to the sample
+# through the unit id
 set.seed(1)
 x.pop <- 2 + 0.5 * data_pop$study.variable + rnorm(nrow(data_pop), 0, 5)
 x <- x.pop[match(data_samp_srs$id, data_pop$id)]
@@ -296,21 +303,24 @@ boot.RW <- direct.boot.stsrs(data_samp_srs, population.size, R,
 
 # The replicate weights from boot.replicates reproduce 
 # the Rao-Wu bootstrap variance estimate
-c(var(apply(boot.replicates(boot.RW), 2, function(w) sum(w * y))), boot.RW$boot.var)
+c(var(apply(boot.replicates(boot.RW), 2, function(w) sum(w * y))),
+  boot.RW$boot.var)
 
 # STSRSWOR - Rao-Wu for the population total
 # Rescale the study variable values within each stratum using 
 # boot.sample and rescale.factor
 population.size.st <- as.vector(table(data_pop_st$stratum))
 boot.RW.st <- direct.boot.stsrs(data_samp_stsrs, population.size.st, R,
-                                stratum = "stratum", bootstrap.method = "Rao.Wu")
+                                stratum = "stratum",
+                                bootstrap.method = "Rao.Wu")
 y.st <- data_samp_stsrs$study.variable
 C <- boot.RW.st$rescale.factor
 strata <- sort(unique(data_samp_stsrs$stratum))
 ybar <- tapply(y.st, data_samp_stsrs$stratum, mean)
 total.RW.st <- sapply(boot.RW.st$boot.sample, function(boot.rep) {
   h <- match(boot.rep$stratum, strata)
-  sum(boot.rep$bootstrap.weight * (ybar[h] + C[h] * (y.st[boot.rep$row.id] - ybar[h])))
+  sum(boot.rep$bootstrap.weight *
+        (ybar[h] + C[h] * (y.st[boot.rep$row.id] - ybar[h])))
 })
 # The bootstrap variance estimate reproduced from boot.sample
 # is the same as the Rao-Wu bootstrap variance estimate

@@ -50,10 +50,14 @@ df <- data.frame(
                  "WR","WOR"),
   check.names = FALSE, stringsAsFactors = FALSE)
 
+cite_t <- function(key) {
+  if (knitr::is_latex_output()) sprintf("\\citet{%s}", key) else sprintf("@%s", key)
+}
+
 knitr::kable(df, 
   col.names = c("Design","Family","Bootstrap method","Resampling"),
   
-  caption = "Bootstrap methods implemented in \\CRANpkg{bootsurv} by family, sampling design, and resampling scheme. Pseudo-pop: pseudo-population; Boot weight: bootstrap weight; WR: with replacement; WOR: without replacement; WR (Bernoulli): with-replacement resampling carried out through Bernoulli selection; distribution: the weight adjustments are drawn from a distribution rather than by resampling. Under the two-stage cluster design, the method of Chauvet (2007) also allows conditional Poisson sampling and that of Rao, Wu, and Yue (1992) also allows IPPS sampling at the first stage.",
+  caption = paste0("Bootstrap methods implemented in \\CRANpkg{bootsurv} by family, sampling design, and resampling scheme. Pseudo-pop: pseudo-population; Boot weight: bootstrap weight; WR: with replacement; WOR: without replacement; WR (Bernoulli): with-replacement resampling carried out through Bernoulli selection; distribution: the weight adjustments are drawn from a distribution rather than by resampling. Under the two-stage cluster design, the method of ", cite_t("Chauvet:2007"), " also allows conditional Poisson sampling and that of ", cite_t("Rao:Wu:Yue:1992"), " also allows IPPS sampling at the first stage."),
   booktabs = TRUE,
   escape = FALSE,
     linesep = c(
