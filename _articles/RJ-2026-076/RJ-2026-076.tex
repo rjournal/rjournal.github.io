@@ -1,0 +1,1798 @@
+% !TeX root = RJwrapper.tex
+\title{deepImp: Configurable Neural-Network Imputation for Mixed-Type and Compositional Data in R}
+
+
+\author{by Matthias Templ}
+
+\maketitle
+
+\abstract{%
+Missing values are common in applied data analysis, and increasingly the variables to be completed are of heterogeneous measurement scales or live on a constrained sample space. We present deepImp, an R package that imputes missing values with configurable feed-forward neural networks and addresses two data types in a single framework: general mixed-type data (continuous, count, semi-continuous, binary and nominal variables) and compositional data with rounded zeros (values reported as zero because they fall below a detection limit). Imputation proceeds by iterative chained single-variable prediction; each variable is modelled by a multilayer perceptron whose depth, width, dropout, activation, batch normalisation and optimiser are user-configurable through one architecture object, with sensible defaults. Imputations are either point predictions or, for multiple imputation, draws from the predictive distributions of bootstrap-fitted networks, which are pooled with Rubin's rules. The compositional path generalises the rounded-zero method of Templ (2021). On the compositional side each incomplete part is pivoted to the front, predicted in pivot log-ratio coordinates and censored at the detection limit before back-transformation. Networks run on a native torch backend that requires no Python installation, with an optional keras3 backend. Results are returned as a tidy S3 object with reproducible seeds. We describe the design and implementation, illustrate usage and evaluate the mixed-type engine against eight competing methods from six R packages, including the autoencoder of rMIDAS2, at default settings. In simulations with 20 replicates per setting, the point mode ties with random-forest imputers when the dependence between the variables is linear, and its error is on average 14 to 17 percent below that of the best competitor when the dependence is nonlinear with interactions, under all three missingness mechanisms, at two to seven times the runtime of missRanger. This advantage shrinks when half of the values are missing and as the sample grows, and on wide tables the forests are more accurate. Intervals pooled from the draw mode reach nominal coverage on a linear design, as those of mice do, whereas pooled point imputations do not; for interaction coefficients that the imputation model has to discover, no method in the comparison covers well, deepImp included.
+}
+
+\section{Introduction}\label{introduction}
+
+Discarding incomplete cases is wasteful and, except under restrictive conditions,
+biased \citep{littlerubin2019}: complete-case analysis is unbiased when the data are
+missing completely at random (and, for some estimands, under more general
+mechanisms), but it discards the partially observed rows, so the resulting
+estimators are less efficient (they have larger variance). Under other
+missingness mechanisms it is also biased.
+Principled treatment instead \emph{imputes} the missing
+entries from the observed structure of the data. Among single- and
+multiple-imputation strategies, \emph{chained} (fully conditional) approaches have
+become a workhorse: each incomplete variable is regressed on the others in turn,
+and the procedure is iterated until the completed data set stabilises. In R this
+idea is implemented by \CRANpkg{mice} \citep{vanbuuren2011mice}, by the iterative
+robust model-based imputation (IRMI) and related robust imputation methods of the
+\CRANpkg{VIM} package
+\citep{kowarik2016vim, templ2011irmi, templ2023robust, templ2024gam}, and, with a
+random-forest learner, by the fast \CRANpkg{missRanger} \citep{mayer2024missRanger} and
+its predecessor \CRANpkg{missForest} \citep{stekhoven2012missforest}; joint-model and
+EM-based approaches such as \CRANpkg{Amelia} \citep{honaker2011amelia} complement them.
+
+A parallel line of work replaces the per-variable learner with a neural network.
+Denoising autoencoders \citep{gondara2018mida} and generative adversarial networks
+\citep{yoon2018gain} can capture nonlinear dependence and interactions that
+linear-model imputers miss, and in principle scale to many variables. The
+denoising-autoencoder approach is available to R users through rMIDAS
+\citep{lall2023rmidas} and its successor \CRANpkg{rMIDAS2} \citep{robinson2026rmidas2}, the
+most directly comparable package; it handles continuous
+and categorical variables, but runs on a Python backend that the R user installs
+and maintains alongside R. More
+broadly, much of the deep-imputation literature ships as research code rather
+than as documented, dependency-light software, and the packaged methods rarely
+address the two settings below.
+
+Two practically important settings are then under-served. The first is
+genuinely \emph{mixed-type} data, where continuous, count, semi-continuous, binary and
+nominal variables must be completed together, each with an appropriate model and
+loss (the criterion that training minimises, such as the squared error for a
+numeric and the cross-entropy for a categorical variable). The second is \emph{compositional} data, which carry only relative information
+and live on the simplex; here the recurring problem is not absence but
+\emph{censoring}: values below a detection limit are reported as zero (``rounded
+zeros''), and naive imputation distorts the log-ratio geometry that any
+compositional analysis depends on \citep{aitchison1986, filzmoser2018applied}.
+\citet{templ2021} introduced a neural-network method for these rounded zeros as a
+compositional-only keras/TensorFlow prototype with a single censoring rule;
+deepImp generalises that method and is the software publication it announced
+(see the section ``From prototype to package'' below).
+
+This article presents \CRANpkg{deepImp}, an R package that addresses both settings in
+one framework. Its contributions are those of a \emph{methods-and-software} paper, not
+a new estimator:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\tightlist
+\item
+  \textbf{A chained neural-network engine for general mixed-type data.} \texttt{impNNet()}
+  completes continuous, count, semi-continuous, binary and nominal variables
+  together, choosing a regression or a classification head per variable from an
+  automatic scale-type guess (\texttt{guessType()}). It returns either point
+  imputations or multiple imputations drawn from bootstrap-fitted conditional
+  models, which \CRANpkg{mice} pools with Rubin's rules (see the sections
+  ``Chained neural-network imputation'' and ``Using the package'').
+\item
+  \textbf{A first-class, validated architecture object.} Depth, layer widths,
+  dropout, activation, batch normalisation, optimiser and learning rate are
+  described by one \texttt{deepimp\_arch()} object with construction-time checks and
+  sensible defaults, rather than being hard-coded or passed as unvalidated
+  arguments; a \texttt{deepimp\_control()} object does the same for the training
+  settings (see ``Package design and implementation'').
+\item
+  \textbf{A Python-free backend behind a thin seam.} Networks run on a native
+  \CRANpkg{torch} backend \citep{rtorch} that needs no Python installation; an optional
+  \CRANpkg{keras3} backend is selected per call through the same three-function seam
+  (see ``Package design and implementation'').
+\item
+  \textbf{A tidy, reproducible result object.} Imputation returns a
+  \texttt{"deepimp"} S3 object with \texttt{print()}, \texttt{summary()}, \texttt{plot()}, \texttt{getImputed()}
+  and \texttt{predict()} methods, per-replicate convergence traces and an explicit
+  \texttt{seed} (see ``Using the package'').
+\item
+  \textbf{A compositional path that generalises \citet{templ2021}.} \texttt{impNNetCoDa()} carries the same engine onto the simplex: each
+  incomplete part is pivoted to the front, the first pivot log-ratio coordinate
+  is predicted from the rest, censored at the detection limit --- by truncation,
+  a truncated-normal expectation, or not at all (the earlier method offered
+  truncation only) --- and back-transformed with the observed parts preserved up
+  to closure.
+\item
+  \textbf{An open, evaluated release.} Version 1.2.0, which this article describes, is on CRAN. The
+  mixed-type engine is evaluated against eight competing methods over missingness
+  mechanisms, rates and dependence structures, for point accuracy, runtime,
+  distributional fidelity and the coverage of pooled intervals, with studies of
+  seed variability and of the sensitivity to the settings, and on two real data
+  sets (see ``Case studies'' and ``Evaluation'').
+\end{enumerate}
+
+\subsection{From prototype to package}\label{from-prototype-to-package}
+
+\CRANpkg{deepImp} began as the software behind a single method. \citet{templ2021}
+developed the neural-network imputation of rounded zeros in a book chapter
+devoted to one special case --- \emph{all-continuous compositional} data --- and
+released it as a \CRANpkg{keras} \citep{keras} and TensorFlow prototype: deepImp 1.0.0,
+distributed on Bitbucket and requiring a Python installation. An early
+\texttt{impNNet} appears there only as a raw-scale continuous benchmark. The chapter
+closes by announcing where the software was headed:
+
+\begin{quote}
+``The presented algorithms using ANNs are part of a larger R package for deep
+learning in imputation and compositional data analysis that is work in
+progress, and it will be published independently of this contribution.''
+\citep{templ2021}
+\end{quote}
+
+This article is that independent publication. Its core, chained neural-network
+imputation of \emph{general mixed-type} data with per-variable regression and
+classification heads, goes beyond the chapter. The compositional method carries
+over as one path through the same engine, with a validated architecture object
+in place of pass-through arguments, three censoring rules instead of
+truncation only, a default runtime without Python, and a diagnostic S3 result
+object. Because the chapter already compares the compositional method with its
+competitors on real geochemical data, the evaluation in this article is devoted
+to the mixed-type engine and, on the compositional side, to the choice between
+the censoring rules.
+
+A further extension, robustness to \emph{cellwise outliers}, is outside the scope of
+this package. A cellwise outlier is a single contaminated cell in an otherwise
+clean row, such as a body weight keyed as 750 instead of 75.0 kg. Under a
+squared-error loss one such cell can distort the network fitted to its column
+and, through the chain, the imputations of other variables. Robust losses change
+the target of every conditional model and need an evaluation of their own, so
+they are the subject of separate work; here all networks use the standard
+squared-error and cross-entropy losses. The remainder of the article positions deepImp in the R
+imputation ecosystem, describes its design and implementation, illustrates usage
+on mixed-type and compositional examples, and benchmarks the mixed-type engine.
+
+\section{The R imputation ecosystem}\label{the-r-imputation-ecosystem}
+
+We first survey the established R packages, then the Python frameworks that
+dominate the deep-imputation literature.
+
+\subsection{The CRAN landscape}\label{the-cran-landscape}
+
+R imputers follow one of three strategies. \emph{Chained} imputation, or fully
+conditional specification (FCS), models each incomplete variable given the
+others and cycles through the variables. \CRANpkg{mice} \citep{vanbuuren2011mice} does
+so with generalised linear models and predictive mean matching,
+\CRANpkg{missForest} \citep{stekhoven2012missforest} with random forests,
+\CRANpkg{missRanger} \citep{mayer2024missRanger} and \CRANpkg{mixgb}
+\citep{deng2023mixgb, deng2024mixgb} with fast random-forest and gradient-boosted-tree
+learners, and \CRANpkg{VIM} \citep{kowarik2016vim} with iterative robust model-based
+imputation (IRMI). \emph{Joint} imputation fits one model for all variables at once:
+\CRANpkg{Amelia} \citep{honaker2011amelia} assumes a multivariate normal distribution,
+\CRANpkg{missMDA} \citep{josse2016missmda} a low-rank factorial structure, and the denoising autoencoders
+and adversarial networks of the deep-imputation literature, including
+\CRANpkg{rMIDAS2}, are neural joint models. \emph{Donor} methods, such as the
+\(k\)-nearest-neighbour and hot-deck imputation in \CRANpkg{VIM}, copy observed
+values from similar rows. \CRANpkg{deepImp} is a chained method: a \emph{configurable
+deep network} is the per-variable learner inside the chain, and the same chained
+engine is carried onto the simplex to impute compositional rounded zeros. Table \ref{tab:ecosystem} places deepImp among the
+established tools along the dimensions that matter for the two settings of this
+article.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\linewidth - 18\tabcolsep) * \real{0.2170}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 18\tabcolsep) * \real{0.1038}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 18\tabcolsep) * \real{0.1604}}
+  >{\centering\arraybackslash}p{(\linewidth - 18\tabcolsep) * \real{0.0755}}
+  >{\centering\arraybackslash}p{(\linewidth - 18\tabcolsep) * \real{0.0660}}
+  >{\centering\arraybackslash}p{(\linewidth - 18\tabcolsep) * \real{0.0472}}
+  >{\centering\arraybackslash}p{(\linewidth - 18\tabcolsep) * \real{0.0755}}
+  >{\centering\arraybackslash}p{(\linewidth - 18\tabcolsep) * \real{0.0660}}
+  >{\centering\arraybackslash}p{(\linewidth - 18\tabcolsep) * \real{0.0755}}
+  >{\centering\arraybackslash}p{(\linewidth - 18\tabcolsep) * \real{0.1132}}@{}}
+\caption{\label{tab:ecosystem} R imputation packages by imputation strategy and learner, with their feature coverage and most recent CRAN release (CRAN sweep, 26 November 2026). Column keys: ``Strategy'' = chained (fully conditional), joint model or donor-based; ``Mixed'' = handles mixed measurement scales; ``Zeros'' = imputes compositional rounded zeros (values left-censored below a detection limit on the simplex); ``DL'' = deep-learning learner; ``R-only'' = needs nothing outside R (no Python or Java); ``MI'' = multiple imputation; ``Diagn.'' = built-in diagnostics.}\tabularnewline
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Package
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Strategy
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Learner
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+Mixed
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+Zeros
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+DL
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+R-only
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+MI
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+Diagn.
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+Last CRAN
+\end{minipage} \\
+\midrule\noalign{}
+\endfirsthead
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Package
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Strategy
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Learner
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+Mixed
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+Zeros
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+DL
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+R-only
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+MI
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+Diagn.
+\end{minipage} & \begin{minipage}[b]{\linewidth}\centering
+Last CRAN
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\CRANpkg{deepImp} & chained & neural network & yes & yes & yes & yes & Rubin & yes & 2026-11 \\
+\CRANpkg{mice} & chained & GLM / PMM & yes & no & no & yes & Rubin & yes & 2025-12 \\
+\CRANpkg{VIM} & donor, chained & kNN / IRMI / GAM & yes & no & no & yes & yes & yes & 2026-09 \\
+\CRANpkg{missForest} & chained & random forest & yes & no & no & yes & no & no & 2025-10 \\
+\CRANpkg{missRanger} & chained & RF (ranger) + PMM & yes & no & no & yes & yes & no & 2024-12 \\
+\CRANpkg{miceRanger} & chained & RF (ranger) & yes & no & no & yes & yes & no & 2021-09 \\
+\CRANpkg{mixgb} & chained & gradient boosting & yes & no & no & yes & yes & no & 2026-01 \\
+\CRANpkg{Amelia} & joint & EM, normal & partial & no & no & yes & Rubin & no & 2024-11 \\
+\CRANpkg{missMDA} & joint & PCA / MCA / FAMD & yes & no & no & yes & yes & no & 2026-09 \\
+\CRANpkg{rMIDAS2} & joint & autoencoder & yes & no & yes & no & yes & no & 2026-09 \\
+\CRANpkg{softImpute} & joint & SVD completion & no & no & no & yes & no & no & 2025-05 \\
+\CRANpkg{robCompositions} & donor, chained & kNN / EM (log-ratio) & no & yes & no & yes & no & yes & 2026-10 \\
+\CRANpkg{zCompositions} & replace, joint & parametric / lrEM & no & yes & no & yes & yes & no & 2026-06 \\
+\end{longtable}
+
+The table also lists two packages that the text does not discuss, miceRanger
+\citep{miceranger} and softImpute \citep{hastie2015softimpute}.
+
+Two gaps stand out. First, deep learning is barely represented on CRAN: among the
+roughly 250 packages of the \emph{MissingData} CRAN Task View, the only deep-learning
+imputer is rMIDAS, a denoising-autoencoder method that called Python and
+TensorFlow through \CRANpkg{reticulate} \citep{reticulate}; it was archived on CRAN in November 2026.
+Its successor \CRANpkg{rMIDAS2} \citep{robinson2026rmidas2} runs the Python
+(\(\ge 3.9\)) backend as a local server process that R addresses over HTTP. This
+design avoids \CRANpkg{reticulate} at run time and keeps the Python process out
+of the R session, but the R user still installs and maintains a Python
+environment next to R (the next section reports the measured footprint). To
+our knowledge no other CRAN package offers in-process neural-network imputation
+without an external runtime (as of November 2026).\footnote{Two near-misses do not change this:
+  \CRANpkg{mlim} \citep{mlim} (version 0.6.0, released on 5 October 2026) can enable an h2o
+  (Java) deep-learning learner, but only as an optional path, and \texttt{vaeac} in \CRANpkg{shapr} \citep{sellereite2020shapr} is a torch-based
+  conditional sampler for Shapley-value explanation rather than a general imputation
+  interface.} Second, the neural and the compositional worlds are disjoint: rMIDAS2
+targets mixed-type data, while \CRANpkg{zCompositions} \citep{palarea2015zcompositions} and \CRANpkg{robCompositions}
+impute rounded zeros without a network, and the \emph{CompositionalData} Task View lists
+no neural tool. \CRANpkg{deepImp} occupies the empty cell --- a Python-free neural
+imputer that serves both mixed-type and compositional data.
+
+\subsection{Beyond R: deep generative imputation in Python}\label{beyond-r-deep-generative-imputation-in-python}
+
+The deep-imputation literature is largely Python-based. Two influential methods are
+GAIN \citep{yoon2018gain}, a generative adversarial imputer, and MIWAE
+\citep{mattei2019miwae}, an importance-weighted autoencoder; both are available through
+HyperImpute \citep{jarrett2022hyperimpute}, a benchmarking framework that also provides
+the missing-data handling of the synthetic-data library SynthCity
+\citep{qian2023synthcity}, which does not impute directly but delegates to HyperImpute.
+The Synthetic Data Vault \citep{patki2016sdv} is a further synthesis library that fills
+missing values only by mean/mode preprocessing before modelling. All of these
+require a maintained Python environment and sit outside the R toolchain;
+\CRANpkg{deepImp}'s aim on this axis is to bring a configurable neural imputer to R
+users with nothing to install beyond the package.
+
+How much a Python backend costs the R user is an empirical question, so we
+measured it for the two neural imputers on CRAN (\texttt{benchmark/v3/e9\_deploy.sh}). On
+a Linux server (Ubuntu 24.04, R 4.3.3 with only the base and recommended
+packages, Python 3.12, no administrator rights) each package was installed into
+an empty library from binary packages. \CRANpkg{deepImp} needs two steps, both
+inside R: \texttt{install.packages("deepImp")} installs 40 packages (120 MB, 87
+seconds), and the first use of \CRANpkg{torch} downloads libtorch, after which
+the library holds 923 MB (CPU build, 68 seconds). rMIDAS2 with \CRANpkg{arrow} \citep{arrow}
+and \CRANpkg{reticulate} installs 31 R packages (99 MB, 46 seconds), and its
+backend then needs a Python virtual environment. On this machine
+\texttt{rMIDAS2::install\_backend()} stopped because \CRANpkg{reticulate} accepted no
+installed Python for creating the environment (the system Python has no pip
+module), and the remedy it proposes, \texttt{reticulate::install\_python()}, failed to
+build Python after eight minutes. Creating the environment by hand with
+\texttt{python3\ -m\ venv} and pip worked within about a minute. It holds 6.0 GB with the
+default PyTorch wheel for Linux, which includes the CUDA libraries, and 1.5 GB
+with the CPU-only wheel (0.9 GB on macOS). After installation the first
+imputation of a small data set took six seconds with either package. Both
+packages therefore carry a deep-learning runtime of roughly one gigabyte, and
+neither is light. They differ in who manages that runtime. libtorch is fetched
+by an R package into the R library, whereas the Python environment of rMIDAS2 is
+a second software stack with its own installer, its own updates and its own
+failure modes. The server design of rMIDAS2 keeps \CRANpkg{reticulate} out of
+the run time, which is a real improvement over rMIDAS, although its installer
+still depends on it.
+
+\section{Chained neural-network imputation}\label{chained-neural-network-imputation}
+
+\subsection{The chained imputation engine}\label{the-chained-imputation-engine}
+
+Let \(\mathbf{X}\) be an \(n \times p\) data frame with an arbitrary pattern of
+missing entries, recorded once as a logical mask \(\mathbf{M}\). \CRANpkg{deepImp}
+first replaces the missing cells with starting values --- \(k\)-nearest-neighbour
+imputation via \CRANpkg{VIM} by default (\texttt{initialize\ =\ "knn"}, \texttt{"mean"}, or
+\texttt{"hotdeck"}) --- and then refines them by chained single-variable prediction. One
+\emph{sweep} visits every incomplete variable \(j\) in turn and, treating the rows where
+\(X_j\) was observed as the training set and the originally missing rows as the
+prediction set, fits a model of \(X_j\) on the current values of the remaining
+variables \(\mathbf{X}_{-j}\) and overwrites the missing cells of column \(j\) with
+its predictions, or with draws from the fitted conditional distribution in draw
+mode (see below). Sweeps are repeated up to \texttt{iterations} times (default 3 for \texttt{impNNet()}, 2 for \texttt{impNNetCoDa()}, 5 in draw mode). After each sweep the engine
+computes a single change score, pooled over all imputed cells: each numeric cell
+contributes the absolute change from the previous sweep standardised by its
+column's standard deviation, each categorical cell contributes an indicator of a
+class change, and the sum is divided by the total number of imputed cells. In
+point mode the chain stops once this score falls below the tolerance \texttt{eps}; draw
+mode runs all sweeps. Because the missing
+mask is captured up front, only genuinely missing cells are ever overwritten, and
+observed values are never altered. The engine is summarised in
+Figure \ref{fig:engine} and Algorithm 1.
+
+\setkeys{Gin}{keepaspectratio}
+
+\begin{figure}
+
+{\centering \includegraphics[width=0.95\linewidth,alt={Schematic of the chained imputation engine. A left-to-right row of boxes labelled X1, X2, X3, dots, Xp is joined by arrows -- the inner loop, which fits one per-variable network at a time and overwrites that variable's missing cells. A long arrow arcs back above the row from Xp to X1 -- the outer loop, which repeats the whole sweep until the pooled change in the imputed cells falls below the tolerance eps.}]{figure/engine-1} 
+
+}
+
+\caption{The chained imputation engine. An inner loop visits each incomplete variable in turn and refits a per-variable network on the current values of the other variables; an outer loop repeats the sweep until the pooled change in the imputed cells falls below the tolerance eps.}\label{fig:engine}
+\end{figure}
+
+Algorithm 1 states the non-compositional case; the compositional path of
+\texttt{impNNetCoDa()} replaces the per-variable model with the pivot-coordinate model
+of \citet{templ2021} described below.
+
+\begin{verbatim}
+Algorithm 1: chained neural-network imputation (impNNet)
+input : data X (n x p) with missing mask M; architecture A;
+        maximum sweeps T; tolerance eps
+1  initialise the missing cells of X            (kNN / mean / hotdeck)
+2  for t = 1, ..., T:                            # one sweep
+3      for each incomplete variable j:
+4          fit a type-appropriate network for X_j on the
+               other variables, using rows where X_j is observed
+               (a bootstrap resample of them in draw mode)
+5          overwrite the missing cells of X_j with its predictions
+               (point mode) or with draws (draw mode)
+6      delta <- pooled standardised change over all imputed cells
+7      if point mode and delta < eps then stop
+output: completed data X
+\end{verbatim}
+
+\subsection{Point imputation and multiple imputation}\label{point-imputation-and-multiple-imputation}
+
+\texttt{impNNet()} runs in one of two modes, and the two differ in what varies between
+the \texttt{m} completed data sets. In \emph{point mode} (\texttt{draw\ =\ "none"}, the default), each
+missing cell receives the network's prediction: the conditional mean of a
+numeric target and the most probable class of a categorical one, and the chain
+stops at a near-fixed point. With \texttt{m\ \textgreater{}\ 1} the completions then differ only
+through retraining noise (weight initialisation, minibatch order and the
+validation split), not through draws from a predictive distribution. Such
+replicates are not multiple imputations in the sense of \citet{rubin1987} and must not
+be pooled with Rubin's rules; \texttt{as\_mids()} warns if they are. Point imputation is
+the right tool when the completed values are themselves the output, as in
+prediction pipelines, data editing in official statistics or preprocessing
+before disclosure control, but conditional means understate the variability of
+the data and can inflate associations in downstream models.
+
+In \emph{draw mode} (\texttt{draw\ =\ "pmm"} or \texttt{"normal"}) every replicate propagates both
+sources of uncertainty that multiple imputation requires \citep{littlerubin2019}.
+Parameter uncertainty enters through the fit: each network is trained on a
+bootstrap resample of the observed rows of its target, and the out-of-bag rows
+serve as the validation set for early stopping. Residual uncertainty enters
+through the imputed values. For a numeric target, \texttt{draw\ =\ "pmm"} (predictive mean
+matching, as in \CRANpkg{mice}) finds the \texttt{pmm\_k} observed rows (default 5) whose
+predictions are closest to the prediction for the missing cell and copies the
+observed value of one of them at random, so counts, spikes at zero and bounded
+ranges are preserved by construction; \texttt{draw\ =\ "normal"} adds a normal residual
+whose standard deviation is estimated from the out-of-bag residuals. For a
+categorical target the imputed class is sampled from the predicted class
+probabilities. Draw mode runs a fixed number of sweeps, records the mean and
+standard deviation of the imputed values of each variable by sweep and
+replicate (a chain trace, as in \CRANpkg{mice}), and returns \texttt{m} completions that
+\texttt{as\_mids()} hands to \CRANpkg{mice} for analysis and pooling with Rubin's rules.
+
+The section ``Inference and coverage'' checks both statements by simulation: on a
+linear design, 95 percent intervals pooled from PMM draws cover six estimands at
+0.91 to 0.96,
+as those of \CRANpkg{mice} do, whereas point replicates pooled as if they were
+multiple imputations cover regression coefficients at
+0.25 to 0.72.
+It also shows a limit of draw mode for analysis models with interactions.
+
+\subsection{Variable types and model heads}\label{variable-types-and-model-heads}
+
+The per-variable model is chosen from the measurement scale of the target.
+\texttt{guessType()} classifies each column as \texttt{numeric}, \texttt{count}, \texttt{mixed}
+(semi-continuous, i.e.~a spike of repeated values such as zeros together with a
+continuous part), \texttt{binary} or \texttt{nominal}, using simple value-based heuristics; with
+\texttt{vartypes\ =\ "guess"} (the default) \texttt{impNNet()} calls it automatically, and the
+user may instead pass an explicit type vector. The \texttt{numeric}, \texttt{count} and \texttt{mixed}
+targets use a regression network with a single linear output unit trained under squared-error
+loss; the target is internally centred and scaled for training, and predictions
+are mapped back to the original scale. Count predictions are rounded to
+non-negative integers. Binary and nominal targets use a softmax output over the
+observed levels trained under cross-entropy loss; point mode imputes the class
+with the largest output probability, and draw mode samples from these
+probabilities. Numeric predictors are standardised (when \texttt{normalize\ =\ TRUE}) and
+categorical predictors are one-hot encoded, with the encoding learned on the
+training rows and applied unchanged to the prediction rows. Types are resolved in
+the order \texttt{binary}, \texttt{mixed}, \texttt{count}, \texttt{numeric}, and an explicit \texttt{vartypes} vector
+overrides the automatic guess.
+
+Every head is a generalised linear model plus a network correction
+(\texttt{glm\_offset\ =\ TRUE}, the default). For each fit the engine first estimates a
+ridge-penalised linear regression (numeric targets) or a multinomial logit
+model (categorical targets, via \CRANpkg{nnet} \citep{venables2002mass}) on the training rows, and adds its
+linear predictor as a fixed offset to the network output. The last network layer
+starts at zero, so the untrained head equals the GLM, and because the untrained
+state competes in early stopping, the network keeps a correction only where it
+lowers the validation loss. The network therefore adds nonlinear effects and
+interactions on top of a GLM fit, and does not have to learn weak linear
+directions on its own, which a freely initialised network tends to miss and which
+matter for regression coefficients estimated from the imputed data. The small
+ridge penalty (\texttt{glm\_ridge}) keeps the GLM defined under separation, rare levels
+and nearly as many predictors as observed rows.
+
+\subsection{Compositional data and rounded zeros}\label{compositional-data-and-rounded-zeros}
+
+Compositional data carry only relative information, so analysis proceeds in
+log-ratio coordinates \citep{aitchison1986}. \texttt{impNNetCoDa()} treats each part that
+contains rounded zeros as a target: it pivots that part to the first position and
+maps the \(D\)-part composition to pivot log-ratio coordinates
+\citep{filzmoser2018applied}, an orthonormal (isometric log-ratio) basis whose first
+coordinate isolates the pivoted part's relative information,
+\begin{equation}
+z_1 \;=\; \sqrt{\tfrac{D-1}{D}}\;\ln\frac{x_1}{\Big(\prod_{k=2}^{D} x_k\Big)^{1/(D-1)}},
+\label{eq:pivot}
+\end{equation}
+and predicts \(z_1\) from the remaining coordinates with the same regression head
+as above. The detection limit
+\texttt{dl{[}j{]}} of the pivoted part is mapped to a coordinate threshold \(\varphi_i\);
+because the pivot coordinate of \texttt{dl{[}j{]}} depends on the geometric mean of the
+remaining parts, this threshold is computed per row \(i\) rather than as a single
+constant. The prediction is \emph{censored} at \(\varphi_i\) so that an imputed rounded
+zero stays below the limit, as it must. Three censoring rules are offered through
+\texttt{correction}:
+
+\begin{itemize}
+\tightlist
+\item
+  \texttt{"truncate"} (default) sets any predicted coordinate above \(\varphi_i\) to
+  \(\varphi_i\), reproducing the rule of \citet{templ2021};
+\item
+  \texttt{"expectation"} replaces it by the conditional mean \(E[z_1 \mid z_1 < \varphi_i]\)
+  of a normal truncated from above at \(\varphi_i\),\footnote{Explicitly \(\hat z_1 - \sigma\,
+    \phi(\alpha)/\Phi(\alpha)\) with \(\alpha = (\varphi_i - \hat z_1)/\sigma\), where
+    \(\hat z_1\) is the network prediction, \(\sigma\) the residual standard deviation of
+    the fitted pivot-coordinate model, and \(\phi,\Phi\) the standard-normal density and
+    distribution function; the inverse Mills ratio is evaluated in log space for
+    numerical stability.} an opt-in refinement justified when the pivot coordinate is
+  approximately Gaussian;
+\item
+  \texttt{"none"} applies no censoring (used for ablation).
+\end{itemize}
+
+The back-transformation uses \texttt{pivotCoordInv()} and \texttt{adjustImputed()} from
+\CRANpkg{robCompositions} \citep{robCompositions}; these
+preserve the ratios among the observed parts and rescale only the imputed part.
+Setting \texttt{coda\ =\ FALSE} bypasses the log-ratio transform and imputes on the raw
+scale, providing a direct ablation of the compositional treatment. Starting
+values for the rounded zeros default to compositional \(k\)-NN
+(\texttt{initialize\ =\ "kNNa"}, via \texttt{robCompositions::impKNNa()}). \CRANpkg{robCompositions}
+is needed only for this path and is therefore a suggested, not a required,
+dependency.
+
+Table \ref{tab:rules} compares the three rules on simulated compositions (ten
+parts, \(n = 200\), the block design of \citet{templ2021}) in which the values below the
+10, 30 or 50 percent quantile of every part are rounded to zero. Without
+censoring, 86 to
+95 percent of the imputed values lie
+above their detection limit, because the networks are trained only on values
+above it; \texttt{"none"} is an ablation and not a rule for imputation. \texttt{"truncate"}
+sets 54 to
+85 percent of the imputed
+values exactly at the limit, which creates ties and shrinks the variability of
+the imputed part at the higher rates. \texttt{"expectation"} places every value
+strictly below the limit and has the smaller Aitchison distance at all three
+rates, although all rules impute too high on average. It is preferable when a
+part has many rounded zeros or when ties at the limit would disturb the
+analysis; \texttt{"truncate"} reproduces the published method and is adequate when
+rounded zeros are rare.
+
+\begin{table}
+
+\caption{\label{tab:rules}The three censoring rules of impNNetCoDa() on simulated compositions (10 parts, n = 200, 20 data sets per rate). Zeros: share of rounded zeros per part. On the replaced cells: share of imputed values above and at their detection limit, geometric mean of the ratio of imputed to true value, and standard deviation of the log imputed values over that of the log true values (SD ratio). Over the data set: mean absolute error of the variation matrix (Var. error) and mean Aitchison distance between imputed and true rows (A. dist.).}
+\centering
+\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}[t]{llrrrrrr}
+\toprule
+Zeros & Rule & Above & At limit & Ratio & SD ratio & Var. error & A. dist.\\
+\midrule
+10 \% & truncate & 0.00 & 0.54 & 1.13 & 1.02 & 0.76 & 0.17\\
+ & expectation & 0.00 & 0.00 & 1.04 & 0.98 & 0.78 & 0.11\\
+ & none & 0.86 & 0.00 & 1.86 & 1.14 & 0.84 & 0.66\\
+30 \% & truncate & 0.00 & 0.79 & 1.33 & 0.83 & 0.96 & 0.54\\
+ & expectation & 0.00 & 0.00 & 1.17 & 0.91 & 0.86 & 0.41\\
+ & none & 0.92 & 0.00 & 2.34 & 0.88 & 1.17 & 1.38\\
+50 \% & truncate & 0.00 & 0.85 & 1.50 & 0.65 & 1.17 & 0.97\\
+ & expectation & 0.00 & 0.00 & 1.34 & 0.69 & 1.08 & 0.86\\
+ & none & 0.95 & 0.00 & 2.58 & 0.87 & 1.36 & 1.99\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Package design and implementation}\label{package-design-and-implementation}
+
+The engineering goal is that the imputation logic should not know which deep-learning
+framework runs underneath. \CRANpkg{deepImp} is therefore a backend-agnostic engine
+that calls a thin, three-function backend \emph{seam}; the same \texttt{deepimp\_arch()} object is
+translated into a concrete network by whichever backend is selected. This section
+describes that design, the reproducibility engineering, the result object, and how
+the seam is extended.
+
+\subsection{Layered architecture}\label{layered-architecture}
+
+The package is organised in four layers (Figure \ref{fig:arch}). The user-facing
+entry points \texttt{impNNet()} and \texttt{impNNetCoDa()} validate their arguments and call the
+shared engine \texttt{.run\_chain()}, which owns the sweep loop, the convergence score and
+the type-safe write-back. The engine is parameterised by a pluggable \emph{column
+function}: \texttt{.impute\_column()} for mixed-type data and \texttt{.impute\_column\_coda()} for the
+compositional path, so the two settings reuse one loop and differ only in how a
+single column is completed. The column function calls the backend seam --- the three
+S3 generics \texttt{build\_model()}, \texttt{fit\_model()} and \texttt{predict\_model()} --- which the
+\CRANpkg{torch} and \CRANpkg{keras3} backends implement. The seam contract is small
+and explicit: \texttt{build\_model()} returns a compiled model for a task (regression or
+classification), \texttt{fit\_model()} trains it and returns the fitted object with its
+training history, and \texttt{predict\_model()} returns a numeric vector for regression and a
+row-stochastic \(n \times K\) probability matrix for classification. Because the
+contract fixes these shapes, the engine is identical across backends.
+
+\begin{figure}
+
+{\centering \includegraphics[width=0.78\linewidth,alt={A vertical stack of four labelled bands connected by downward arrows: user API (impNNet, impNNetCoDa); engine (.run_chain with pluggable column function); backend seam (build_model, fit_model, predict_model); and backends (torch, keras3). The seam band is highlighted as the single point of contact with any deep-learning framework.}]{figure/arch-1} 
+
+}
+
+\caption{The four layers of deepImp. User entry points call the shared chained engine, which is parameterised by a pluggable per-column function and reaches the network only through a three-function backend seam implemented by the torch and keras3 backends.}\label{fig:arch}
+\end{figure}
+
+\subsection{The architecture object}\label{the-architecture-object}
+
+The network is described by a backend-neutral \texttt{deepimp\_arch()} object:
+
+\begin{verbatim}
+library(deepImp)
+deepimp_arch(hidden = c(256, 128, 64), dropout = 0.1, activation = "relu",
+             batchnorm = TRUE, optimizer = "adam", learning_rate = 1e-3)
+\end{verbatim}
+
+\begin{verbatim}
+#> <deepimp_arch>
+#>   hidden layers : 256 -> 128 -> 64 
+#>   dropout       : 0.1 
+#>   activation    : relu 
+#>   batchnorm     : TRUE 
+#>   optimizer     : adam (lr = 0.001 )
+#>   GLM offset    : yes (ridge = 0.001 )
+\end{verbatim}
+
+The \texttt{hidden} vector gives the width of each hidden layer and, through its length, the
+depth. The other arguments are \texttt{dropout}, \texttt{activation} (\texttt{relu}, \texttt{tanh}, \texttt{sigmoid},
+\texttt{elu} or \texttt{leaky\_relu}), \texttt{batchnorm}, \texttt{optimizer} (\texttt{adam}, \texttt{sgd} or \texttt{rmsprop}),
+\texttt{learning\_rate}, \texttt{weight\_decay} and the GLM offset (\texttt{glm\_offset}, \texttt{glm\_ridge}). Every argument is checked at construction, so a misspecification fails
+early with an informative message rather than deep inside model fitting:
+
+\begin{verbatim}
+deepimp_arch(dropout = 1.2)   # rejected at construction time
+\end{verbatim}
+
+\begin{verbatim}
+#> Error: `dropout` must be a single number in [0, 1).
+\end{verbatim}
+
+A convenience constructor \texttt{deepimp\_arch\_small()} returns a shallow two-layer network
+for small problems and quick runs, and scalar arguments forwarded through \texttt{...} (for
+example \texttt{impNNet(x,\ hidden\ =\ c(64,\ 32))}) are assembled into a \texttt{deepimp\_arch()}
+internally. The same object drives both backends but is realised differently: each
+hidden layer expands to dense \(\to\) batch-normalisation \(\to\) activation \(\to\)
+dropout, and for a classification target the torch backend emits logits and applies
+\texttt{nn\_cross\_entropy\_loss} (softmax at prediction) while the keras3 backend adds an
+explicit softmax layer and one-hot targets. The cross-backend tests in
+\texttt{tests/testthat/test-cross-backend.R} exercise both backends against this one
+contract.
+
+\subsection{Fit control and reproducibility engineering}\label{fit-control-and-reproducibility-engineering}
+
+The default backend is \CRANpkg{torch} \citep{rtorch}, which links against libtorch and
+needs \textbf{no Python installation} (libtorch is downloaded on first use). It is the
+primary, fully supported backend. The \CRANpkg{keras3} backend \citep{keras3}, selected
+with \texttt{backend\ =\ "keras"}, is an optional secondary layer: it needs a Python
+installation with TensorFlow, which \texttt{keras3::install\_keras()} sets up once, and
+shares the engine, the validation split and the early-stopping and restore-best
+rules with the torch backend, which the package tests check across both backends.
+
+Training is controlled by a validated \texttt{deepimp\_control()} object, the counterpart
+of \texttt{deepimp\_arch()}; its main settings are listed in Table \ref{tab:control}, and
+\texttt{epochs}, \texttt{patience}, \texttt{batch\_size} and \texttt{validation\_split} can also be passed to
+\texttt{impNNet()} directly. Each network trains in minibatches until the validation
+loss has not improved for \texttt{patience} epochs, and the weights with the lowest
+validation loss are restored. Early stopping is driven by a training/validation
+split made in the engine, so the held-out rows are the same whichever backend
+fits the model. In point mode, sweeps after the first start from the previous
+sweep's weights (warm start) with a shorter patience, and replicates can run in
+parallel through \CRANpkg{future.apply} \citep{bengtsson2021future}.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.2222}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.1481}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 4\tabcolsep) * \real{0.6296}}@{}}
+\caption{\label{tab:control} Main training settings of \protect\texttt{deepimp\_control()}.}\tabularnewline
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Setting
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Default
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Meaning
+\end{minipage} \\
+\midrule\noalign{}
+\endfirsthead
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Setting
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Default
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Meaning
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\texttt{epochs} & 400 & upper bound on the training epochs per fit \\
+\texttt{patience} & 10 & epochs without improvement of the validation loss before stopping \\
+\texttt{restore\_best} & \texttt{TRUE} & return the weights with the lowest validation loss \\
+\texttt{batch\_size} & \texttt{"auto"} & minibatch size; \texttt{"auto"} gives about 32 minibatches per epoch, between 32 and 512 rows \\
+\texttt{validation\_split} & 0.2 & share of the observed rows held out for early stopping (out-of-bag rows in draw mode) \\
+\texttt{lr\_schedule} & \texttt{"none"} & \texttt{"plateau"} halves the learning rate when the validation loss stalls \\
+\texttt{device} & \texttt{"cpu"} & \texttt{"cuda"} or \texttt{"auto"} for a GPU (torch backend) \\
+\texttt{warm\_start} & point mode & continue from the previous sweep's weights \\
+\texttt{parallel} & \texttt{FALSE} & run the \texttt{m} replicates in parallel \\
+\texttt{min\_obs} & 20 & fewer observed values keep the starting values (see below) \\
+\end{longtable}
+
+Several further details make chained neural imputation behave predictably. A
+\texttt{seed} argument seeds both R and the backend, and per replicate the engine offsets
+it so the \(m\) completions differ. Singleton minibatches, which would break batch
+normalisation, are skipped, and \texttt{device\ =\ "cpu"} is the default because many users
+have no GPU and the networks are small; on Apple Silicon, the MPS device is not
+offered because its current operator coverage can silently drop the monitored
+metric. The missing mask is captured once, so the observed cells are provably never
+altered; count columns are rounded back to non-negative integers on write-back; and
+if the compositional \(k\)-NN initialisation fails at high rounded-zero rates the engine
+falls back from \texttt{kNNa} to \texttt{knn} so the chain can still start. Reproducibility is
+\textbf{bit-exact only on a single-threaded CPU torch backend with \texttt{dropout\ =\ 0}}; with
+\texttt{dropout\ \textgreater{}\ 0} the training-time dropout masks are not fully pinned by the seed in the
+current \CRANpkg{torch} build, so repeated runs are close but not identical, and the
+keras3 backend does not reproduce the torch results. The package was rewritten from
+the 1.0.0 keras-only prototype of \citet{templ2021}; a deprecation shim
+(\texttt{.handle\_deprecated\_args()}) keeps the old argument names working with a warning.
+
+The package keeps its required dependencies small. It imports \CRANpkg{torch},
+\CRANpkg{nnet} (a recommended package, for the multinomial offset) and
+\CRANpkg{VIM} (the default \(k\)-NN start); \CRANpkg{robCompositions},
+\CRANpkg{keras3}, \CRANpkg{mice} and \CRANpkg{future.apply} are suggested and
+needed only for the compositional path, the keras3 backend, pooling and parallel
+replicates. This reduces the recursive non-base dependencies from 110 for
+version 1.1.0 to 45 (CRAN, November 2026), 39 of them outside the recommended
+packages (\CRANpkg{torch} alone has 23 such dependencies, \CRANpkg{VIM} 16). In
+an empty library the package and its dependencies occupy 120 MB, and 923 MB once
+libtorch is installed (see ``Beyond R'' above).
+
+The package is designed for the CPU. The networks are small and train on
+minibatches of at most 512 rows, so a single fit offers little to parallelise.
+In a comparison on mixed-type data with ten columns (Apple M1 Max, one process),
+one thread was the fastest setting, or within 3 percent of it, at every size from
+300 to 10,000 rows: at \(n = 10{,}000\) a point imputation took
+47 seconds with
+one thread and 55
+with eight. We therefore recommend one thread per process (\texttt{num\_threads\ =\ 1})
+and, where cores are available, running the \texttt{m} replicates in parallel
+(\texttt{parallel\ =\ TRUE}). \texttt{device\ =\ "cuda"} moves the fits to a CUDA GPU through
+\CRANpkg{torch}. For the same reason we expect no benefit from a GPU at these
+sizes, but we have not measured one, and the \texttt{"cuda"} path should be regarded as
+untested at scale.
+
+Edge cases are handled by safeguards with informative messages. All arguments
+are validated before any fit. A column without any observed value is an error,
+and a constant target, including a categorical one with a single observed class,
+is filled with its value without a network. A target with fewer than \texttt{min\_obs}
+observed values keeps its starting values with a warning; more encoded predictors than
+observed rows trigger a warning that recommends a smaller network and weight
+decay. Predictor levels that are rare or absent from the training rows map to
+zero rows of the one-hot encoding. For categorical targets with strongly
+imbalanced classes, point mode imputes the majority class more often than it
+occurs, whereas draw mode preserves the class shares in expectation. Skipped
+variables are listed in \texttt{info\$skipped} and by \texttt{summary()}.
+
+\subsection{Anatomy of a deepimp object}\label{anatomy-of-a-deepimp-object}
+
+Both entry points return an S3 object of class \texttt{"deepimp"}: a list holding the
+original data, the \texttt{m} completed data sets, the \texttt{deepimp\_arch()} used, and an \texttt{info}
+element with the mode, the training settings, per-replicate convergence traces
+and a \texttt{converged} flag, the chain trace, a training history with one row per
+fitted network (epochs used, best epoch, best validation loss), the variables
+skipped by a safeguard, the seeds, and the number of imputed cells. Accessors keep
+the object tidy: \texttt{getImputed()} returns one completion, all \texttt{m}, or the long
+format of \CRANpkg{mice} (\texttt{m\ =\ "long"}), \texttt{as.data.frame()} returns the first,
+\texttt{print()} reports the problem size, backend and architecture, \texttt{summary()} returns a
+\texttt{summary.deepimp} object that states the mode, the sweeps run, whether the chain
+converged and the epochs used, and \texttt{plot()} draws the convergence or the chain
+trace. \texttt{as\_mids()} converts a draw-mode result into a \CRANpkg{mice} \texttt{mids} object
+for \texttt{with()} and \texttt{pool()}. With \texttt{keep\_models\ =\ TRUE} the fitted networks are
+stored as plain arrays, so that \texttt{predict()} imputes new rows without retraining
+and the object survives \texttt{saveRDS()}. All methods are documented on the help page
+\texttt{?deepimp}. We use S3 because the result is a plain list that users inspect
+directly, and because \CRANpkg{mice}, \CRANpkg{VIM} and \CRANpkg{robCompositions}
+use the same conventions; for the same reason the imputation functions keep the
+camel-case verbs of these packages, while the constructors (\texttt{deepimp\_arch()},
+\texttt{deepimp\_control()}) use snake case.
+
+\subsection{The extension contract}\label{the-extension-contract}
+
+Adding a third backend is a contained change: implement the three seam generics
+\texttt{build\_model()}, \texttt{fit\_model()} and \texttt{predict\_model()} for a new backend class against
+the contract above,
+
+\begin{verbatim}
+# -> compiled model
+build_model(backend, task, input_dim, output_dim, arch)
+# -> fitted model + training history
+fit_model(backend, model, x_train, y_train, x_valid, y_valid, control)
+# -> regression: numeric vector; classification: n x K probabilities
+predict_model(backend, fitted, x_new)
+\end{verbatim}
+
+\noindent and register the backend constructor and the \texttt{backend} argument of the
+entry points. Two further generics, \texttt{export\_model()} and \texttt{import\_model()}, convert
+a fitted model to plain arrays and back; a backend needs them only for
+\texttt{keep\_models\ =\ TRUE} and \texttt{predict()}.
+Supporting a new data type is likewise a matter of supplying a new column function to
+the same engine loop --- indeed the compositional path is exactly such a plug-in. In
+version 1.2.0 the seam generics are internal (\texttt{?backend-torch} is marked
+\texttt{\textbackslash{}keyword\{internal\}}), so this is a contributor- or fork-level extension point;
+exporting the seam for third-party backends is planned for a future release.
+
+\section{Using the package}\label{using-the-package}
+
+\CRANpkg{deepImp} is available from CRAN and is installed with
+\texttt{install.packages("deepImp")}; the examples below need version 1.2.0 or later.
+
+\subsection{Mixed-type data}\label{mixed-type-data}
+
+The \texttt{boys} data from \CRANpkg{mice} record growth and pubertal development for
+748 Dutch boys: age, height, weight, body-mass index and head circumference
+(continuous), testicular volume (a count), two ordered pubertal stages and a
+nominal region of residence, with missing values in several variables. By default
+\texttt{impNNet()} infers the per-variable scale type with \texttt{guessType()}, which the user
+can inspect or override:
+
+\begin{verbatim}
+guessType(boys)$type
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] "numeric" "numeric" "numeric" "numeric" "numeric" "nominal" "nominal"
+#> [8] "count"   "nominal"
+\end{verbatim}
+
+A single small network then completes all variable types at once. \CRANpkg{deepImp}
+has no \emph{ordinal head}, that is, no output layer for ordered categories (such as a
+cumulative-logit layer that respects the order of the levels), so the ordered
+stages are imputed as nominal factors:
+
+\begin{verbatim}
+data(boys, package = "mice")
+imp <- impNNet(boys, arch = deepimp_arch_small(), epochs = 100,
+               iterations = 10, seed = 1)
+imp
+\end{verbatim}
+
+\begin{verbatim}
+#> <deepimp>
+#>   observations : 748
+#>   variables    : 9
+#>   imputations  : 1
+#>   backend      : torch
+#>   architecture :
+#> <deepimp_arch>
+#>   hidden layers : 64 -> 32 
+#>   dropout       : 0.1 
+#>   activation    : relu 
+#>   batchnorm     : TRUE 
+#>   optimizer     : adam (lr = 0.001 )
+#>   GLM offset    : yes (ridge = 0.001 )
+\end{verbatim}
+
+\begin{verbatim}
+completed <- getImputed(imp)
+head(completed)
+\end{verbatim}
+
+\begin{verbatim}
+#>     age  hgt   wgt   bmi   hc gen phb tv   reg
+#> 1 0.035 50.1 3.650 14.54 33.7  G1  P1  0 south
+#> 2 0.038 53.5 3.370 11.77 35.0  G1  P1  0 south
+#> 3 0.057 50.0 3.140 12.56 35.2  G1  P1  0 south
+#> 4 0.060 54.5 4.270 14.37 36.7  G1  P1  0 south
+#> 5 0.062 57.5 5.030 15.21 37.3  G1  P1  0 south
+#> 6 0.068 55.5 4.655 15.11 37.0  G1  P1  0 south
+\end{verbatim}
+
+\texttt{impNNet()} returns a \texttt{"deepimp"} object. \texttt{print()} reports the problem size, the
+backend and the architecture, and \texttt{summary()} lists the number of imputed cells per
+variable:
+
+\begin{verbatim}
+summary(imp)
+\end{verbatim}
+
+\begin{verbatim}
+#> <deepimp> summary
+#>   observations : 748
+#>   variables    : 9
+#>   imputations  : 1 (point mode)
+#>   backend      : torch
+#>   missing per variable:
+#> hgt wgt bmi  hc gen phb  tv reg 
+#>  20   4  21  46 503 503 522   3 
+#>   sweeps run   : 10 of 10
+#>   converged    : 0 of 1 replicate(s); last change 0.0264
+#>   epochs/fit   : median 3.5 (range 2-71)
+\end{verbatim}
+
+\texttt{plot()} shows the pooled per-sweep change that drives the stopping rule
+(Figure \ref{fig:conv}). A second check compares imputed with observed values.
+In the boys data the missingness depends on age: genital stage was assessed for
+almost no boy under eight, and most of the missing heights belong to boys around
+two. The marginal distributions of observed and imputed values therefore have to
+differ, and the comparison is made conditional on age
+(Figure \ref{fig:obsimp}).
+
+\begin{figure}
+
+{\centering \includegraphics[width=0.7\linewidth,alt={Line-and-point plot of the pooled standardised change against sweep number, dropping from about 0.6 at sweep 1 to below 0.05 at sweep 2 and then fluctuating between about 0.02 and 0.07 up to sweep 10.}]{figure/conv-1} 
+
+}
+
+\caption{Chained-convergence trace for the boys imputation, as drawn by plot() on the deepimp object: the pooled standardised change over all imputed cells drops sharply after the first sweep and then fluctuates between about 0.02 and 0.07, above the tolerance eps = 0.01, so the chain runs all ten sweeps.}\label{fig:conv}
+\end{figure}
+
+\begin{figure}
+
+{\centering \includegraphics[width=0.9\linewidth,alt={Two scatter plots against age with observed values in grey and imputed values in magenta. Left: height rises with age along a curved band, and the twenty imputed heights lie inside the band. Right: genital stage G1 to G5 rises with age; the imputed stages lie in the same age ranges as the observed ones, and almost all boys under eight are imputed as G1.}]{figure/obsimp-1} 
+
+}
+
+\caption{Observed and imputed values against age in the boys imputation: height (left) and genital stage (right, jittered vertically). The imputed values continue the relation of the observed ones with age; boys under eight, whose stage was not assessed, are imputed as prepubertal (G1).}\label{fig:obsimp}
+\end{figure}
+
+The completions above are point imputations. For inference, draw mode returns
+\texttt{m} multiple imputations (see ``Point imputation and multiple imputation''), and
+\texttt{as\_mids()} passes them to \CRANpkg{mice}, which fits the analysis model on each
+completed data set and pools the estimates with Rubin's rules:
+
+\begin{verbatim}
+mi <- impNNet(boys, arch = deepimp_arch_small(dropout = 0), epochs = 100,
+              m = 5, draw = "pmm", seed = 1)
+fit <- with(as_mids(mi), lm(hgt ~ age + reg))
+summary(mice::pool(fit))[, c("term", "estimate", "std.error", "df")]
+\end{verbatim}
+
+\begin{verbatim}
+#>          term   estimate  std.error       df
+#> 1 (Intercept) 71.8661271 1.31688514 737.5854
+#> 2         age  6.5685906 0.05508079 739.5102
+#> 3     regeast  0.7682503 1.40588040 739.3617
+#> 4     regwest -1.5750374 1.33391165 727.1959
+#> 5    regsouth -1.3171233 1.37591649 732.3316
+#> 6     regcity -1.3976107 1.67222992 731.8190
+\end{verbatim}
+
+\texttt{getImputed(mi,\ m\ =\ "all")} returns the five completions as a list, and
+\texttt{plot(mi,\ type\ =\ "trace")} shows the chain trace by sweep and replicate.
+
+\subsection{Options, backends and tuning}\label{options-backends-and-tuning}
+
+The imputer exposes a few controls that matter in practice. \texttt{initialize} chooses the
+starting values (\texttt{"knn"}, the default, \texttt{"mean"} or \texttt{"hotdeck"}); \texttt{iterations} and
+\texttt{eps} bound the chained sweeps; and the training settings of \texttt{deepimp\_control()}
+(Table \ref{tab:control}) control per-model training length through early
+stopping, so \texttt{epochs} is only an upper bound. \texttt{dropout} trades regularisation
+against reproducibility --- a positive value (the default \texttt{0.1}) regularises the
+network and is recommended for use, while \texttt{dropout\ =\ 0} is the only setting that is
+bit-reproducible under a fixed seed (see the section on fit control). The same call
+runs on the optional keras3 backend by passing \texttt{backend\ =\ "keras"}, reusing the very
+same architecture object:
+
+\begin{verbatim}
+impNNet(boys, arch = deepimp_arch_small(), epochs = 100, seed = 1, backend = "keras")
+\end{verbatim}
+
+This returns a \texttt{"deepimp"} object of the same shape; the two backends do not produce
+bit-identical results, and the keras3 backend additionally needs a Python and
+TensorFlow installation, whereas the default torch backend does not.
+
+Which of these settings matter is examined in the section ``Seeds and settings'':
+the size of the network changes little, the starting values and the number of
+sweeps change most, and several settings only trade runtime.
+
+\subsection{Compositional data with rounded zeros}\label{compositional-data-with-rounded-zeros}
+
+Geochemical data routinely contain rounded zeros: concentrations below an
+instrument's detection limit are reported as zero. The \texttt{chorizonDL} data from
+\CRANpkg{robCompositions} hold element concentrations from the Kola Project
+C-horizon soils \citep{reimann2008}. We take a subset of parts in which some values fall below the
+detection limit (coded as zero) and impute them in log-ratio coordinates, setting
+the detection limit of each part to its smallest detected value (the true limits
+are not recorded with these data, so the smallest observed value is a
+conservative proxy):
+
+\begin{verbatim}
+data(chorizonDL, package = "robCompositions")
+x  <- chorizonDL[, c("Ca", "Mg", "Na", "K", "As", "Bi", "S")]
+dl <- sapply(x, function(z) min(z[z > 0]))   # detection limit = smallest detected value
+sum(x == 0)                                   # rounded zeros present in the data
+\end{verbatim}
+
+\begin{verbatim}
+#> [1] 31
+\end{verbatim}
+
+\begin{verbatim}
+imp <- impNNetCoDa(x, dl = dl, label = 0, correction = "truncate",
+                   arch = deepimp_arch_small(), epochs = 100, seed = 1)
+head(getImputed(imp))
+\end{verbatim}
+
+\begin{verbatim}
+#>     Ca   Mg  Na    K  As    Bi  S
+#> 1 2280 4560 140 1300 0.3 0.061 52
+#> 2 1720 1560 140  600 0.2 0.015 11
+#> 3 2240 5780 300 3000 0.4 0.011 38
+#> 4 3300 4170 510 1400 0.3 0.014 26
+#> 5 1120 3280  40 2800 2.2 0.234 51
+#> 6 1710 3460 140 1000 0.2 0.011 23
+\end{verbatim}
+
+The rounded zeros are replaced by positive values at or near each part's detection
+limit, while the observed parts keep their relative information up to the rescaling
+that closure induces once the imputed parts are filled in; the back-transformation
+through \texttt{pivotCoordInv()} and \texttt{adjustImputed()} can occasionally leave an imputed
+value a hair above the nominal limit through floating-point round-off. The
+rounded-zero methodology, and a comparative evaluation of its original keras-based
+implementation (deepImp 1.0.0), are published in \citet{templ2021}; \texttt{impNNetCoDa()} here
+\emph{demonstrates} the generalised implementation --- a validated architecture, three
+censoring rules and a Python-free backend. The three rules are compared in the
+section ``Compositional data and rounded zeros''; the comparison with other
+rounded-zero methods is not repeated here.
+
+\section{Case studies}\label{case-studies}
+
+Two case studies use real, genuinely incomplete mixed-type data; a third,
+synthetic study measures runtime scaling. All are scripted under
+\texttt{benchmark/v3/} and render here from committed result files; the methods and
+their settings are those of the evaluation (Table \ref{tab:methods}).
+
+\subsection{Biomedical and survey data}\label{biomedical-and-survey-data}
+
+The \texttt{boys} data \citep{vanbuuren2011mice} record nine growth and maturation variables
+(numeric, count, ordered-factor and nominal) for 748 Dutch boys and carry about 24
+percent genuine missingness (223 complete cases). The second data set comes from
+the \CRANpkg{NHANES} package \citep{nhanes} (US National Health and Nutrition Examination
+Survey). These data are prepared for teaching and resampled with replacement,
+so we deduplicate by respondent identifier, keep 16 demographic, body-measure
+and clinical variables with at most 50 percent missing and subsample to
+\(n = 2500\) (12 percent missing, 1425 complete cases). No population-level
+inference is drawn. To measure recovery against a known
+truth we additionally mask 10 percent of the \emph{observed} cells completely at random,
+impute the masked frame, and score only those masked cells; this is repeated over
+10 mask replicates. Accuracy on a numeric or count variable \(j\) is the normalised
+root-mean-square error over its masked cells \(\mathcal{M}_j\),
+\begin{equation}
+\mathrm{NRMSE}_j = \frac{1}{s_j}\sqrt{\frac{1}{|\mathcal{M}_j|}\sum_{i \in \mathcal{M}_j} (x_{ij} - \hat x_{ij})^2},
+\label{eq:nrmse}
+\end{equation}
+where \(x_{ij}\) is the true and \(\hat x_{ij}\) the imputed value and \(s_j\) the
+standard deviation of the true values of variable \(j\); on a categorical variable
+it is the proportion of falsely classified masked cells (PFC). Both are averaged
+over the variables of each type, and lower is better.
+
+\begin{table}
+
+\caption{\label{tab:real}Mask-and-recover on the boys data (n = 748) and on the NHANES subset (n = 2500): 10 percent of the observed cells masked completely at random, means over 10 mask replicates, ordered by the NRMSE on boys. Seconds (s) per completed data set, or per set of five for the methods marked MI.}
+\centering
+\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}[t]{lrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{boys} & \multicolumn{3}{c}{NHANES}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Method & NRMSE & PFC & s & NRMSE & PFC & s\\
+\midrule
+deepImp point & 0.26 & 0.51 & 86 & 0.68 & 0.35 & 206\\
+missForest & 0.27 & 0.51 & 3 & 0.69 & 0.34 & 21\\
+missRanger & 0.30 & 0.51 & 8 & 0.70 & 0.35 & 62\\
+deepImp PMM (MI) & 0.32 & 0.54 & 1885 & 0.91 & 0.44 & 2835\\
+VIM IRMI & 0.36 & 0.48 & 16 & 0.95 & 0.36 & 92\\
+mice (MI) & 0.39 & 0.54 & 8 & 0.99 & 0.45 & 51\\
+missRanger PMM (MI) & 0.40 & 0.57 & 7 & 0.98 & 0.48 & 56\\
+Amelia (MI) & 0.41 & 0.68 & 4 & 1.00 & 0.51 & 13\\
+VIM kNN & 0.42 & 0.51 & 1 & 0.88 & 0.42 & 4\\
+rMIDAS2 (MI) & 0.59 & 0.52 & 3 & 0.88 & 0.43 & 12\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On both data sets the point mode of \texttt{impNNet()} has the lowest NRMSE of the ten
+methods (Table \ref{tab:real}): 0.26 on \texttt{boys},
+ahead of \CRANpkg{missForest} (0.27) and
+\CRANpkg{missRanger} (0.30), and
+0.68 on NHANES
+(0.69 and 0.70). On
+the categorical variables it is level with the forests, and IRMI
+(\texttt{boys}) and \CRANpkg{missForest} (NHANES) have the lowest PFC. The joint
+autoencoder of rMIDAS2 has the highest NRMSE of all methods on \texttt{boys} and lies
+behind the forests on NHANES. The methods that draw from a predictive distribution, among them the
+draw mode of \texttt{impNNet()}, have a higher NRMSE by construction. The evaluation
+below scores them on distributions and on inference. The cost of the networks
+is runtime: the point mode needs 86
+seconds on \texttt{boys} and 206 seconds
+on NHANES where the forests need 3
+to 62 seconds, and five PMM
+imputations take 31 and
+47 minutes.
+
+Imputation should also preserve the relationships an analyst cares about. On
+the data without extra masking we fitted two regression models per data set to
+ten imputations of every MI method and pooled them with Rubin's rules. There is
+no known truth here, so the comparison shows agreement only. For every
+coefficient, the PMM draws of \texttt{impNNet()} and \CRANpkg{mice} give estimates
+inside each other's 95 percent intervals. The models that use a heavily
+incomplete variable separate multiple from single imputation. In \texttt{boys},
+genital stage is missing for 503 of the 748 boys, and in the logistic
+regression of an advanced stage on age and height the coefficient of height is
+0.049 (\(-0.025\) to 0.123) from the PMM draws, 0.066 (0.004 to 0.128) from
+\CRANpkg{mice} and 0.061 (\(-0.002\) to 0.123) from the complete cases. A
+single completion by the point mode gives 0.150 (0.094 to 0.206), and
+one by \CRANpkg{missForest} 0.132 (0.077 to 0.186): larger estimates with
+intervals that ignore the imputation uncertainty.
+
+\subsection{Runtime and scaling}\label{runtime-and-scaling}
+
+The chained engine fits one network per incomplete column per sweep, so its
+runtime depends on both dimensions of the table. Figure \ref{fig:scaling} shows
+the wall-clock time of seven methods against \(n\) (at \(p = 10\)) and against \(p\)
+(at \(n = 1000\)), on mixed-type data from the linear process of the evaluation
+with 20 percent of the values missing in every column.
+
+In \(n\), point mode grows far less than proportionally: from
+21 seconds at \(n = 300\) to
+94 seconds at \(n = 10000\), a factor of
+4.4 for 33
+times the rows, because the automatic batch size keeps the number of optimiser
+steps per epoch nearly constant. The forests grow faster. Point mode takes
+9 times as long as
+\CRANpkg{missRanger} at \(n = 300\) and
+0.5 times as long at
+\(n = 10000\), where it needs 94 seconds
+against 201 for \CRANpkg{missRanger} and
+79 for \CRANpkg{missForest}. In \(p\), every
+chained method pays for the growing number of conditional models: from \(p = 10\)
+to \(p = 100\) the runtime of point mode rises by a factor of
+12, that
+of the two forests by about
+21
+and that of \CRANpkg{mice} by about
+190. rMIDAS2 fits one
+joint network, is almost flat in \(p\) (7 seconds
+at \(p = 100\)) and is the fastest of the neural methods at every grid point.
+Draw mode with five imputations costs 9 to 20
+times a point imputation, which amounts to
+3.5 hours at \(p = 100\).
+
+Accuracy moves along the two axes as well. With growing \(n\), the NRMSE of point
+mode goes from 6
+percent above that of \CRANpkg{missRanger} at \(n = 300\) to
+2
+percent below it at \(n = 10000\). With growing \(p\) at \(n = 1000\) point mode falls
+behind: its NRMSE lies 5
+percent above that of \CRANpkg{missRanger} at \(p = 25\),
+12
+percent at \(p = 50\) and
+26
+percent at \(p = 100\). The forests and rMIDAS2 gain from the additional columns
+and the per-column networks do not, so wide tables with few rows per predictor
+lie outside the range in which the default settings are competitive.
+
+Version 1.2.0 itself is much faster than the version of the previous
+submission. On the six grid points of the earlier scaling study, with the same
+data on the same machine, one point imputation at the defaults is between
+5.5 and 16
+times faster than with version 1.1.0, through warm starts across sweeps, a
+lighter training loop and the automatic batch size.
+
+\begin{figure}
+
+{\centering \includegraphics[width=1\linewidth,alt={Two log-log line panels of seconds against n (300 to 10000) and against p (10 to 100) for seven methods. deepImp PMM is highest throughout. deepImp point starts second highest and rises more slowly with n than the forests, mice and kNN, so that missRanger crosses it before n = 10000; in p, mice rises most steeply and rMIDAS2 is nearly flat.}]{figure/scaling-1} 
+
+}
+
+\caption{Wall-clock time (log scale) against the number of rows n at p = 10 (left) and against the number of columns p at n = 1000 (right), on linear-latent mixed-type data with 20 percent of the values missing in every column; means over three data sets, one thread per method. The methods marked MI return five imputations.}\label{fig:scaling}
+\end{figure}
+
+\section{Evaluation}\label{evaluation}
+
+This section asks four questions. Where does a chained network improve on the
+established imputers, and where does it not? Are the draw-mode imputations fit
+for inference? How much do the results depend on seeds and settings? And what
+does the method cost? All studies ran with the CRAN release 1.2.0 at its default
+settings and are scripted under \texttt{benchmark/v3/}. For each study the expected
+outcomes were written into the README of that folder before the run, and the
+README reports every outcome against them, including the expectations that
+failed. The studies concern the mixed-type engine. For the compositional path,
+the censoring rules are compared in the section ``Compositional data and rounded
+zeros'', and the comparison with other rounded-zero methods is in \citet{templ2021}.
+
+\subsection{Competing methods and metrics}\label{competing-methods-and-metrics}
+
+The competitors cover the main families of mixed-data imputation
+(Table \ref{tab:methods}): chained imputation with generalised linear models,
+with trees and with robust regression, a donor method, a joint normal model and
+a joint neural model. The boosted-tree imputer \CRANpkg{mixgb} belongs to the
+same family as \CRANpkg{missRanger} and is not run separately.
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.1500}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.2500}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.1700}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.4300}}@{}}
+\caption{\label{tab:methods} Methods of the evaluation. ``MI'' marks methods that return multiple imputations by draws (m = 5 in the accuracy studies, where every metric is averaged over the completed data sets, and m = 10 in the inference studies).}\tabularnewline
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Family
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Method
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Package
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Settings
+\end{minipage} \\
+\midrule\noalign{}
+\endfirsthead
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Family
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Method
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Package
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Settings
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+chained, neural & deepImp point & deepImp 1.2.0 & defaults, one completed data set \\
+& deepImp PMM, normal (MI) & & defaults of draw mode \\
+chained, GLM & mice (MI) & mice 3.19.0 & default methods (pmm, logreg, polyreg), 10 iterations \\
+chained, trees & missForest & missForest 1.6.1 & defaults \\
+& missRanger & missRanger 2.6.1 & defaults \\
+& missRanger PMM (MI) & & \texttt{pmm.k\ =\ 5}, 100 trees, one run per imputation \\
+& mice with \texttt{rf}, \texttt{cart} (MI) & mice 3.19.0 & inference study with interactions only \\
+chained, robust & IRMI & VIM 7.3.1 & defaults \\
+donor & kNN & VIM 7.3.1 & defaults \\
+joint, normal & Amelia (MI) & Amelia 1.8.3 & factors declared nominal \\
+joint, neural & rMIDAS2 (MI) & rMIDAS2 0.2.0 & defaults, numeric input standardised \\
+\end{longtable}
+
+All methods run at their package defaults, with two exceptions. \CRANpkg{mice}
+runs 10 iterations instead of 5. The numeric columns are standardised before
+they are passed to rMIDAS2 and transformed back afterwards, because its backend
+does not scale its input, and in a preliminary test its defaults on raw input
+imputed the \texttt{boys} data worse than column means (NRMSE 1.07, against 0.47 with
+standardised input). An equal-budget tuning of the two neural methods is
+reported below.
+
+NRMSE and PFC, as defined in the case studies, measure how well single cells
+are recovered. Both reward conditional means and modes: the imputation that
+minimises the expected squared error is the conditional mean, and a draw from
+the correct conditional distribution has \(\sqrt{2}\) times the root-mean-square
+error of that mean. A method that draws, as multiple imputation requires, is
+therefore penalised by NRMSE and PFC by construction, and a low NRMSE says
+nothing about the validity of inference from the completed data. We therefore
+add two groups of measures. Distributional fidelity is measured on the deleted
+cells by the 1-Wasserstein distance between imputed and true values in units of
+the column's standard deviation (numeric variables) and by the total-variation
+distance between the imputed and the true level shares (categorical variables),
+and on the completed data by the mean absolute difference between its
+correlation matrix and that of the full data. Inference is measured by the bias
+of regression coefficients and the coverage of their 95 percent intervals.
+
+\subsection{Simulation design}\label{simulation-design}
+
+Two data-generating processes are used. The \emph{linear} one is the design of the
+previous version of this article: ten variables (four continuous, two counts,
+two binary, two nominal with four levels) derived from a latent normal vector
+with a common correlation of 0.6, so that all dependence is linear on the latent
+scale. The \emph{nonlinear} one has eight variables with smooth nonlinear effects and
+interactions: \(x_4 = \sin(1.5 x_1) + 0.5 x_2^2 + e\), \(x_5 = x_1 x_2 + 0.5 x_3 + e\),
+a binary \(c_1\) with logit \(1.5 x_1 x_3 - 0.5 x_2\), a three-level \(c_2\) whose
+logits contain \(x_3^2\) and \(x_1 x_3\), and an outcome \(y\) that depends on all of
+them and on the interaction of \(x_1\) with \(c_1\). Two variables stay complete in
+each process. The others lose 10 or 30 percent of their values completely at
+random (MCAR), at random given a complete variable (MAR, logistic) or not at
+random (MNAR, logistic in the variable's own value). With \(n = 500\) and
+\(n = 2000\) this gives 24 cells, each with 20 independent replicates, that is, 20
+new data sets with their own deletion pattern and seed. At 30 percent only 5 to
+13 percent of the rows are complete. Five extensions vary one factor at a time:
+MAR at 50 percent; \emph{tail-MAR}, where 85 percent of the values are missing in the
+upper 30 percent of a complete variable and 6 percent elsewhere, so that an
+imputer has to extrapolate; \emph{heavy categorical} missingness, where the factors
+lose 50 percent of their values in the same rows and the numeric variables 10
+percent; \(n = 5000\); and the tuning of the neural methods.
+
+\subsection{Point accuracy and runtime}\label{point-accuracy-and-runtime}
+
+\begin{table}
+
+\caption{\label{tab:e1}Accuracy and runtime on the core grid: means over the twelve cells of each data-generating process (three mechanisms, two rates, two sample sizes; 20 replicates per cell), ordered by NRMSE. Wasserstein (Wass.) and total-variation (TV) distance are computed on the deleted cells, the correlation error (Cor.) on the completed data; lower is better throughout. Seconds (s) at n = 500 and n = 2000 are means per completed data set (point and single imputation) or per set of five (the methods marked MI in the methods table), with one thread per method under full load.}
+\centering
+\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}[t]{llrrrrrrr}
+\toprule
+DGP & Method & NRMSE & PFC & Wass. & TV & Cor. & s (500) & s (2000)\\
+\midrule
+linear & missForest & 0.768 & 0.398 & 0.314 & 0.126 & 0.030 & 1.3 & 6.0\\
+ & missRanger & 0.773 & 0.397 & 0.312 & 0.127 & 0.030 & 3.9 & 23.1\\
+ & deepImp point & 0.773 & 0.398 & 0.293 & 0.125 & 0.033 & 24.6 & 42.1\\
+ & rMIDAS2 (MI) & 0.826 & 0.408 & 0.338 & 0.131 & 0.029 & 1.7 & 6.3\\
+ & VIM kNN & 0.875 & 0.426 & 0.324 & 0.123 & 0.024 & 0.4 & 0.9\\
+ & VIM IRMI & 0.996 & 0.387 & 0.250 & 0.129 & 0.032 & 6.1 & 14.6\\
+ & deepImp PMM (MI) & 1.003 & 0.455 & 0.250 & 0.125 & 0.021 & 408.1 & 729.7\\
+ & mice (MI) & 1.003 & 0.456 & 0.250 & 0.122 & 0.021 & 2.7 & 7.1\\
+ & Amelia (MI) & 1.011 & 0.526 & 0.259 & 0.159 & 0.032 & 0.2 & 0.4\\
+ & missRanger PMM (MI) & 1.045 & 0.523 & 0.266 & 0.210 & 0.037 & 3.9 & 17.9\\
+\addlinespace
+nonlin. & deepImp point & 0.547 & 0.332 & 0.184 & 0.114 & 0.021 & 24.5 & 48.4\\
+ & missRanger & 0.656 & 0.374 & 0.301 & 0.131 & 0.026 & 2.9 & 17.7\\
+ & deepImp PMM (MI) & 0.680 & 0.408 & 0.175 & 0.126 & 0.019 & 507.3 & 958.9\\
+ & missForest & 0.683 & 0.376 & 0.322 & 0.135 & 0.027 & 0.9 & 4.6\\
+ & missRanger PMM (MI) & 0.834 & 0.506 & 0.216 & 0.209 & 0.027 & 3.2 & 16.6\\
+ & rMIDAS2 (MI) & 0.888 & 0.445 & 0.406 & 0.168 & 0.030 & 1.6 & 6.0\\
+ & VIM kNN & 0.906 & 0.416 & 0.413 & 0.138 & 0.029 & 0.3 & 0.7\\
+ & mice (MI) & 0.996 & 0.481 & 0.269 & 0.147 & 0.026 & 1.1 & 2.4\\
+ & Amelia (MI) & 0.998 & 0.519 & 0.275 & 0.154 & 0.028 & 0.1 & 0.4\\
+ & VIM IRMI & 1.140 & 0.464 & 0.322 & 0.202 & 0.044 & 0.4 & 0.9\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table \ref{tab:e1} gives the means over the twelve cells of each process, and
+Figure \ref{fig:e1-fig} the NRMSE by mechanism and rate.
+
+\emph{Linear dependence.} No method class has a structural advantage here, and the
+result is a tie between deepImp's point mode and the two forests: the three are
+the best methods by NRMSE in all twelve cells and lie within about 4 percent of
+each other. Over the 240 data sets, the NRMSE of deepImp point is
+0.6 percent above that of
+\CRANpkg{missForest} (paired comparison, Holm-adjusted
+\(p = 0.032\)) and equal to that of
+\CRANpkg{missRanger} (difference 0.0
+percent). On the categorical variables IRMI has the lowest PFC, about 3 percent
+below deepImp point, which again ties with the forests.
+
+\emph{Nonlinear dependence and interactions.} Here the network pays off. deepImp
+point has the lowest NRMSE in 12 and the lowest PFC in
+12 of the twelve cells, and a lower NRMSE than
+\CRANpkg{missRanger}, the best competitor, in
+236 of the 240 data sets.
+Its NRMSE is 17 percent
+below that of \CRANpkg{missRanger} and
+20 percent below that of
+\CRANpkg{missForest}, and its PFC 11
+percent below both (all Holm-adjusted \(p < 0.001\)). The gain is not confined to
+the variables that carry interactions: it also shows on the smooth \(x_4\).
+
+\emph{Sample size, rate and mechanism.} The lead over \CRANpkg{missRanger} on the
+nonlinear process is 17 percent at
+\(n = 500\) and 14 percent at \(n = 2000\);
+it does not grow with the sample size. It is
+21 percent at a missing rate of 10
+percent and 11 percent at 30 percent.
+The three best methods are the same under MCAR and MAR in seven of the eight
+combinations of process, sample size and rate. Under MNAR every
+method gets worse, as none of them models the missingness mechanism, and the
+forests lose most, so that deepImp's lead is largest there
+(22 percent).
+
+\emph{The joint autoencoder.} rMIDAS2 has a higher NRMSE than \CRANpkg{missRanger}
+and deepImp point in all 24 cells. On the linear process it is the fourth-best
+method, 6 percent behind
+deepImp point; on the nonlinear process the gap is
+38 percent.
+
+\emph{Runtime.} One point imputation with deepImp takes
+25 seconds at \(n = 500\) and
+45 seconds at \(n = 2000\). That is
+7 and
+2.2 times the runtime
+of \CRANpkg{missRanger}, and 22
+and 9 times that of
+\CRANpkg{missForest}. Draw mode is far more expensive: five imputations take
+8 to 14
+minutes, because every replicate runs five sweeps of bootstrap fits without warm
+starts.
+
+\begin{figure}
+
+{\centering \includegraphics[width=1\linewidth,alt={Two panels of NRMSE against six mechanism-by-rate cells (MCAR, MAR and MNAR at 10 and 30 percent) for seven methods. Left, linear process: deepImp point, missRanger and missForest nearly coincide at the bottom, rMIDAS2 and kNN lie above them, and mice and deepImp PMM are highest. Right, nonlinear process: deepImp point is lowest in every cell, followed by missRanger and missForest; deepImp PMM lies near the forests, and kNN, rMIDAS2 and mice are clearly higher.}]{figure/e1-fig-1} 
+
+}
+
+\caption{NRMSE by missingness mechanism and rate at n = 2000 on the linear (left) and the nonlinear (right) data-generating process; means over 20 replicates. On the linear process deepImp's point mode ties with the forests; on the nonlinear process it is the best method in every cell.}\label{fig:e1-fig}
+\end{figure}
+
+\subsection{Further regimes}\label{further-regimes}
+
+\begin{table}
+
+\caption{\label{tab:e1x}Extensions of the core grid: NRMSE and PFC of deepImp's point mode, missRanger (missR.), missForest (missF.) and rMIDAS2. Means over 20 replicates per cell (10 at n = 5000); the numbers after the mechanism are the missing rates in percent.}
+\centering
+\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}[t]{llrrrrrrrrr}
+\toprule
+ & & & \multicolumn{4}{c}{NRMSE} & \multicolumn{4}{c}{PFC}\\
+\cmidrule(lr){4-7}\cmidrule(lr){8-11}
+Regime & DGP & n & deepImp & missR. & missF. & rMIDAS2 & deepImp & missR. & missF. & rMIDAS2\\
+\midrule
+MAR 50 & linear & 500 & 0.87 & 0.77 & 0.76 & 0.80 & 0.45 & 0.42 & 0.42 & 0.42\\
+ &  & 2000 & 0.81 & 0.77 & 0.76 & 0.77 & 0.43 & 0.41 & 0.41 & 0.41\\
+ & nonlin. & 500 & 0.71 & 0.71 & 0.73 & 0.85 & 0.44 & 0.44 & 0.45 & 0.48\\
+ &  & 2000 & 0.62 & 0.63 & 0.65 & 0.80 & 0.41 & 0.40 & 0.41 & 0.45\\
+\addlinespace
+tail-MAR 30 & linear & 500 & 0.83 & 0.84 & 0.84 & 0.86 & 0.36 & 0.38 & 0.38 & 0.37\\
+ &  & 2000 & 0.79 & 0.84 & 0.85 & 0.83 & 0.35 & 0.37 & 0.37 & 0.37\\
+ & nonlin. & 500 & 0.95 & 0.91 & 0.92 & 1.02 & 0.39 & 0.41 & 0.43 & 0.45\\
+ &  & 2000 & 0.86 & 0.85 & 0.89 & 0.97 & 0.38 & 0.39 & 0.40 & 0.43\\
+\addlinespace
+heavy categ. & linear & 500 & 0.76 & 0.74 & 0.74 & 0.76 & 0.42 & 0.41 & 0.41 & 0.40\\
+ &  & 2000 & 0.74 & 0.73 & 0.72 & 0.75 & 0.41 & 0.39 & 0.40 & 0.40\\
+ & nonlin. & 500 & 0.47 & 0.55 & 0.56 & 0.75 & 0.38 & 0.42 & 0.42 & 0.50\\
+ &  & 2000 & 0.45 & 0.49 & 0.50 & 0.70 & 0.34 & 0.37 & 0.38 & 0.44\\
+\addlinespace
+MAR 30 & linear & 5000 & 0.72 & 0.71 & 0.71 & 0.74 & 0.39 & 0.37 & 0.37 & 0.38\\
+ & nonlin. & 5000 & 0.48 & 0.51 & 0.53 & 0.73 & 0.34 & 0.36 & 0.35 & 0.43\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table \ref{tab:e1x} shows the four extensions of the design. Each changes one
+factor of the core grid on the same full data.
+
+\emph{Half of the values missing.} Under MAR at 50 percent the errors of all methods
+rise. On the nonlinear process the point mode keeps the lowest NRMSE, but its
+lead over \CRANpkg{missRanger} shrinks from 11 and
+7 percent at a rate of 30 percent (\(n = 500\) and
+\(n = 2000\)) to about 1 percent. On the linear
+process it falls behind the forests, by 13 percent
+against \CRANpkg{missRanger} at \(n = 500\) and by 5
+percent at \(n = 2000\). With so few observed values per column and a small
+sample, a forest is the safer point imputer.
+
+\emph{Extrapolation.} Under tail-MAR most of the upper range of each incomplete
+variable is unobserved. On the linear process the point mode is the best point
+imputer at both sample sizes (1 and
+6 percent ahead of \CRANpkg{missRanger}), since
+the linear part of each head extrapolates where trees and donors cannot. We had
+expected a larger advantage on the nonlinear process and found none: there the
+point mode has the lowest PFC, and its NRMSE is 5
+percent (\(n = 500\)) and 1 percent (\(n = 2000\))
+above that of \CRANpkg{missRanger}. A network does not extrapolate a nonlinear
+surface any better than a forest.
+
+\emph{Heavy categorical missingness.} With half of the factor values missing, the
+point mode has the lowest PFC of all ten methods on the nonlinear process
+(0.38 and
+0.34, against
+0.42 and
+0.37 for \CRANpkg{missRanger})
+and the lowest NRMSE. On the linear process its PFC lies
+5
+and 3
+percent above the best value, which rMIDAS2 and \CRANpkg{missRanger} reach.
+
+\emph{Larger samples.} At \(n = 5000\) the three leading methods stay within one
+percent of each other on the linear process. On the nonlinear process the lead
+of the point mode over \CRANpkg{missRanger} is 5
+percent, after 11 percent at \(n = 500\) and
+7 percent at \(n = 2000\) under the same mechanism
+and rate: the forests catch up as the sample grows.
+
+\emph{Tuning.} Each neural method was given four configurations per data set in the
+four MAR cells at 30 percent: for deepImp the hidden layers (256, 128, 64) or
+(64, 32) with a dropout of 0.1 or 0, for rMIDAS2 a dropout of 0.5 or 0.2 with 75
+or 200 epochs. The configuration with the lowest error on a masked tenth of the
+observed cells was refitted on the data. Tuning changed the NRMSE of deepImp by
+less than 1
+percent in every cell, and no configuration was selected consistently. rMIDAS2
+gained 18 and
+19 percent on the nonlinear process, with
+the lower dropout and the longer training, and at most about one percent on the
+linear process. In all four cells it stayed behind \CRANpkg{missRanger} and behind
+deepImp at its defaults (nonlinear process, \(n = 2000\):
+0.62 against
+0.54 and
+0.50).
+
+\subsection{Draws against conditional means}\label{draws-against-conditional-means}
+
+As the argument above predicts, the methods that draw have a higher NRMSE and
+PFC than those that impute conditional means (Table \ref{tab:e1}): deepImp's
+PMM draws lie above its point mode in all 24 cells, and \CRANpkg{mice},
+\CRANpkg{missRanger} with PMM and \CRANpkg{Amelia} lie above deepImp point and
+both forests in all 24 cells. In exchange the draws reproduce the distribution of the data.
+deepImp PMM has a smaller Wasserstein distance than deepImp point in
+18 of the 24 cells and a smaller
+correlation error in 21. The
+exceptions are MNAR cells, where no method reproduces the distribution of the
+deleted values. Against \CRANpkg{mice}, deepImp PMM is equivalent on the linear
+process (NRMSE within 0.01 in every cell) and better on the nonlinear one, in
+NRMSE (0.53 to 0.92 against 0.84 to 1.22),
+PFC, Wasserstein distance and correlation error in all twelve cells: its
+conditional models adapt to the nonlinearity, those of \CRANpkg{mice} are linear.
+One competitor result needs a note. \CRANpkg{missRanger} with PMM has the
+largest total-variation distance on the factors in every cell. Its matching
+step compares predicted class labels, all cells with the same predicted class
+are equally close to all observed rows with that prediction, and they then draw
+from the same \texttt{pmm.k} donors.
+
+\subsection{Inference and coverage}\label{inference-and-coverage}
+
+The inference study uses eight variables: a numeric outcome \(y\), numeric
+covariates \(x_1\) and \(x_2\), a binary \(x_3\), a three-level \(x_4\), a count \(w\), a
+binary outcome \(b\) and an auxiliary variable \(z\). Six of them are incomplete:
+\(y\), \(x_1\), \(w\) (depending on \(z\)) and \(x_3\), \(b\) (depending on \(x_2\)) are
+missing at random at 30 percent, and \(x_4\) completely at random at 10 percent,
+which leaves 14 percent of the rows complete. The estimands are the coefficients
+of \(x_1\) and \(x_3\) in the linear model \texttt{y\ \textasciitilde{}\ x1\ +\ x2\ +\ x3\ +\ x4} and in the logistic
+model \texttt{b\ \textasciitilde{}\ x1\ +\ x2\ +\ x3}, the mean of \(y\) and a level share of \(x_4\), with true
+values from two million simulated rows. Every multiple-imputation method
+returns \(m = 10\) completed data sets, pooled with Rubin's rules \citep{rubin1987}.
+Following the question of a referee, the comparison also contains ten \emph{point}
+replicates of deepImp pooled as if they were multiple imputations, and single
+imputations with naive complete-data intervals.
+
+\begin{table}
+
+\caption{\label{tab:cover}Coverage of nominal 95 percent intervals for six estimands (linear process, n = 500, 30 percent MAR, 200 replicates; the Monte Carlo standard error is 0.015 at a coverage of 0.95 and 0.035 at 0.5), and the bias of the linear-model coefficient of x1, whose true value is 1. lm: coefficients of the linear model for y; glm: coefficients of the logistic model for b. The first two rows are references, the next six are multiple-imputation methods with m = 10 and Rubin's rules, the last three are the naive analyses of point imputations.}
+\centering
+\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}[t]{lrrrrrrr}
+\toprule
+ & \multicolumn{6}{c}{Coverage} & Bias\\
+\cmidrule(lr){2-7}\cmidrule(lr){8-8}
+Method & lm x1 & lm x3 & glm x1 & glm x3 & mean y & share x4 & lm x1\\
+\midrule
+full data & 0.96 & 0.95 & 0.94 & 0.96 & 0.98 & 0.96 & -0.005\\
+complete cases & 0.88 & 0.92 & 0.93 & 0.96 & 0.00 & 0.96 & -0.066\\
+deepImp PMM (MI) & 0.91 & 0.95 & 0.94 & 0.94 & 0.94 & 0.96 & -0.022\\
+deepImp normal (MI) & 0.97 & 0.94 & 0.95 & 0.93 & 0.96 & 0.96 & -0.017\\
+mice (MI) & 0.90 & 0.92 & 0.94 & 0.95 & 0.95 & 0.96 & -0.017\\
+missRanger PMM (MI) & 0.76 & 0.94 & 0.82 & 0.90 & 0.92 & 0.96 & -0.107\\
+Amelia (MI) & 0.96 & 0.92 & 0.90 & 0.96 & 0.96 & 0.96 & 0.007\\
+rMIDAS2 (MI) & 0.93 & 0.90 & 0.76 & 0.38 & 0.76 & 0.96 & -0.023\\
+deepImp point, 10 replicates pooled & 0.25 & 0.72 & 0.58 & 0.72 & 0.94 & 0.89 & 0.168\\
+deepImp point, single & 0.19 & 0.61 & 0.50 & 0.56 & 0.93 & 0.91 & 0.167\\
+missForest, single & 0.58 & 0.76 & 0.47 & 0.68 & 0.82 & 0.91 & 0.089\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{Draw mode.} On the linear process the Rubin-pooled intervals of deepImp's draw
+modes are valid (Table \ref{tab:cover}): the coverage of the six estimands is
+0.91 to 0.96 with PMM draws and 0.93 to 0.97
+with normal draws, against 0.91 to 0.96 for \CRANpkg{mice}, with
+biases and interval widths that agree with those of \CRANpkg{mice} within Monte
+Carlo error. At \(n = 2000\) (50 replicates) the coverages are
+0.90 to 0.96, 0.94 to 0.98 and
+0.92 to 0.98. Among the other multiple-imputation methods,
+\CRANpkg{Amelia} is close to nominal on most estimands, while
+\CRANpkg{missRanger} with PMM and rMIDAS2 are biased on several coefficients and
+cover them poorly.
+
+\emph{Point replicates are not multiple imputations.} Pooled as if they were, ten
+point replicates cover the four regression coefficients at only
+0.25 to 0.72 (\(n = 500\)) and
+0.00 to 0.58 (\(n = 2000\)). The reason is bias
+more than a too-small variance: imputed conditional means lie exactly on the
+fitted regression surface, which strengthens the association between the
+variables and biases the coefficients (the coefficient of \(x_1\) by +0.17), and
+the between-replicate variance reflects only retraining noise. Single
+imputations by deepImp or \CRANpkg{missForest} with naive intervals behave the
+same way. Point mode is the tool for recovering cells, and draw mode the tool
+for inference.
+
+\emph{Misspecified analysis models.} When the same variables are generated with
+nonlinear terms, the analysis models above are misspecified, and their
+model-based standard errors are too small: even the full data then cover the
+coefficient of \(x_1\) at only 0.83. With heteroskedasticity-consistent
+(HC3) standard errors \citep{zeileis2020sandwich} the full data cover at
+0.93, deepImp PMM at 0.91,
+deepImp with normal draws at 0.91 and
+\CRANpkg{mice} at 0.91. In this cell the nonlinearity is
+too weak for the network to gain anything over the linear models of
+\CRANpkg{mice}.
+
+\emph{A limitation: interactions in the analysis model.} The picture changes when the
+analysis model itself contains strong nonlinear terms that the imputation model
+has to find. In a further design the outcome carries an interaction
+\(x_1 x_3\) (coefficient 1) and a quadratic term \(x_1^2\) (0.5), the logistic model
+an interaction \(x_1 x_2\) (0.8), and the analysis models contain exactly these
+terms (Table \ref{tab:strong}; \(n = 5000\), 50 replicates). \CRANpkg{mice} with
+its default linear models imputes as if these terms were absent, and its
+coverage of the three coefficients is practically zero. deepImp's PMM draws
+remove half or more of that bias, about as much as the best tree-based alternative
+(\CRANpkg{mice} with \texttt{cart}), but the remaining bias of -0.18
+on the interaction still ruins the coverage. Naively pooled point replicates
+are nearly unbiased on the interaction, an effect of imputing conditional means
+that they pay for with a bias on the main effect of the logistic model
+(0.16). A diagnostic run
+(\texttt{benchmark/v3/README.md}) attributes about 40 percent of the gap between draw
+and point mode to draws in the predictors of the next fit, which attenuate a
+learned interaction like measurement error does, and smaller shares to the
+bootstrap and to the missing warm starts; a longer training does not help. No
+method in this comparison gives valid intervals for an interaction that the
+imputation model has to discover. Analysts who plan such a model should include
+the product term as a variable in the data to be imputed, or use an imputation
+method built for that analysis model.
+
+\begin{table}
+
+\caption{\label{tab:strong}Bias and coverage of 95 percent intervals for the three nonlinear coefficients when the analysis models contain an interaction and a quadratic term: x1:x3 and the square of x1 in the linear model, x1:x2 in the logistic model (true values 1, 0.5 and 0.8; n = 5000, 30 percent MAR, m = 10, 50 replicates). With the full data the coverage is 0.88 to 0.96.}
+\centering
+\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}[t]{lrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{Bias} & \multicolumn{3}{c}{Coverage}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Method & x1:x3 & x1 sq. & x1:x2 & x1:x3 & x1 sq. & x1:x2\\
+\midrule
+deepImp PMM (MI) & -0.18 & -0.04 & -0.10 & 0.12 & 0.46 & 0.86\\
+deepImp normal (MI) & -0.23 & -0.19 & -0.14 & 0.04 & 0.00 & 0.60\\
+mice (MI) & -0.44 & -0.08 & -0.32 & 0.00 & 0.08 & 0.00\\
+mice cart (MI) & -0.21 & -0.03 & -0.13 & 0.14 & 0.66 & 0.30\\
+mice rf (MI) & -0.46 & -0.24 & -0.21 & 0.00 & 0.00 & 0.12\\
+missRanger PMM (MI) & -0.34 & -0.07 & -0.15 & 0.02 & 0.28 & 0.44\\
+Amelia (MI) & -0.61 & -0.27 & -0.34 & 0.00 & 0.00 & 0.00\\
+rMIDAS2 (MI) & -0.35 & -0.17 & -0.12 & 0.00 & 0.00 & 0.42\\
+deepImp point, 10 replicates pooled & -0.01 & -0.04 & 0.12 & 0.98 & 0.90 & 0.72\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Seeds and settings}\label{seeds-and-settings}
+
+\emph{Seeds.} The 20 replicates per cell in the studies above are independent data
+sets, so their variation already contains the seed-to-seed variation of each
+method. To separate the two sources, 20 fixed data sets of each process (MAR,
+30 percent, \(n = 500\)) were imputed with ten seeds each. For deepImp's point
+mode the seed accounts for
+22
+(linear) and 27
+percent (nonlinear) of the variance of the NRMSE. Its standard deviation over
+seeds is 0.017 to 0.019, about half of that over data sets
+and three to four times that of the forests
+(0.004 to 0.006). A network imputer is thus clearly more seed-dependent
+than a forest, and single runs should not be over-read. The conclusion on the
+nonlinear process does not depend on the seed: deepImp is below
+\CRANpkg{missRanger} in 97 percent of the 200 pairs of data
+set and seed. On the linear process, in this cell of small samples and many
+missing values, it is behind \CRANpkg{missRanger} in most pairs, by 4 percent on
+average.
+
+\emph{Settings.} Figure \ref{fig:sens-fig} shows what happens when one setting is
+changed at a time, on the same two cells and on the \texttt{boys} data with 10 percent
+of the observed cells masked (ten data sets each). The paired standard error of
+the changes is about 1 percent, so changes below 3 percent are noise. Three
+findings stand out. First, the size of the network does not matter in the range
+tested: from one hidden layer of 64 units to three layers of 512, 256 and 128
+units the NRMSE stays within 3 percent of the default on all three data sets,
+and so it does for the learning rate, its schedule, weight decay and the batch
+size. On the nonlinear process some changes lower the NRMSE by 3 to 5 percent
+(no dropout, no batch normalisation, a patience of 25, no warm starts), but none
+of them helps on the other two data sets. Second, the starting values matter
+most, and in data-dependent directions: a mean start is
+6 percent better than the
+\(k\)-nearest-neighbour start on the nonlinear process, and a hot-deck start is
+19 percent worse on \texttt{boys}. Third, the first sweep
+brings the whole improvement over the starting values, and further sweeps do not
+improve the result (right panel). On the linear process the NRMSE even rises
+with every sweep, from 0.705 after one sweep
+to 0.772 after ten. The pooled change that
+\texttt{plot()} shows therefore measures stabilisation, not improvement, and the chain
+does not converge to a more accurate completion. Between one and three sweeps
+there is no consistent winner (one sweep has the lower NRMSE on the linear
+process, three sweeps the lower PFC on the nonlinear one), so the default of
+three is not better supported than a single sweep, which is faster.
+
+Some settings only move the runtime. Weight decay and a patience of 25 roughly
+double it (1.8 to 2.0 and 1.9 to 2.1 times the
+default), as does switching off the warm starts, whereas a batch size of 128
+takes 0.4 to 0.5 times the default runtime at the same accuracy. The
+upper bound of 400 epochs is irrelevant in practice: a fit runs for a median of
+15 to 23 epochs in the first sweep and 2 to 5 in later, warm-started sweeps.
+Without the GLM offset the NRMSE is unchanged on the two simulated data sets and
+6 percent higher on \texttt{boys}; its main purpose is
+the unbiasedness of regression coefficients in draw mode (see ``Variable types
+and model heads''). In sum, the defaults are robust in the sense that no single
+change improves all three data sets, and configurability is of use mainly for
+the starting values, the number of sweeps and the trade-off between runtime and
+patience.
+
+\begin{figure}
+
+{\centering \includegraphics[width=1\linewidth,alt={Left: dot chart with nineteen settings on the vertical axis and the percentage change in NRMSE against the default on the horizontal axis, three symbols per setting for the linear process, the nonlinear process and the boys data. Right: three lines of relative NRMSE against the number of sweeps 0, 1, 2, 3, 5 and 10; each drops at the first sweep and is flat afterwards.}]{figure/sens-fig-1} 
+
+}
+
+\caption{Sensitivity of deepImp's point mode. Left: change of the NRMSE relative to the default settings when one setting is changed, on three data sets (ten replicates each; the default is hidden = (256, 128, 64), dropout 0.1, learning rate 0.001, batch size auto, patience 10, kNN start). Right: NRMSE relative to the kNN starting values after a fixed number of sweeps (0 = the starting values).}\label{fig:sens-fig}
+\end{figure}
+
+\section{Summary and discussion}\label{summary-and-discussion}
+
+The core of \CRANpkg{deepImp} is chained neural-network imputation of general
+mixed-type data, with a regression or classification head chosen per variable
+from an automatic scale-type guess, as point imputation or as multiple imputation
+by predictive draws. Around that engine the package provides validated
+architecture and training-control objects, a native \CRANpkg{torch} backend that
+needs no Python, and a tidy, reproducible S3 result object. The compositional
+path generalises the rounded-zero method of \citet{templ2021} with a validated
+architecture, three censoring rules and a Python-free backend.
+
+The evaluation places the package among the established imputers, and the
+following guidance rests on it.
+
+\emph{Recovering cells.} Where the dependence among the variables is nonlinear, the
+point mode was the most accurate method of the comparison: in the twelve
+nonlinear cells of the core grid its NRMSE lay 6 to
+31 percent below that of the better of the two forests, under
+all three missingness mechanisms.
+The lead is smaller in harder settings: about 1
+percent with half of the values missing, 5 percent
+at \(n = 5000\), and none where the missing values lie outside the observed range.
+Where the dependence is linear it tied with \CRANpkg{missRanger} and
+\CRANpkg{missForest}, so accuracy gives no reason to prefer it there. The
+GLM-offset heads explain both findings: a head starts as a generalised linear
+model and keeps a network correction only where that lowers the validation
+loss. A forest is the pragmatic choice when the dependence is close to linear,
+when the table is wide, when a small sample has half of its values missing, or
+when time matters. The joint autoencoder of rMIDAS2 was the fastest neural
+method; on linear data its NRMSE was
+7
+percent above that of the point mode, and on nonlinear data it trailed clearly.
+
+\emph{Inference.} Point imputations must not be used for standard errors, whether
+they come from \CRANpkg{deepImp} or from a forest: they bias regression
+coefficients, and pooling replicates does not repair that. Draw mode gave
+intervals close to nominal coverage when the analysis model was additive in the
+incomplete variables, as \CRANpkg{mice} did at a fraction of the runtime, so
+\CRANpkg{mice} remains the efficient choice whenever its linear conditional
+models are adequate. On the nonlinear design the draws of \CRANpkg{deepImp}
+were closer to the deleted values and to their distributions than those of
+\CRANpkg{mice} on every measure of Table \ref{tab:e1}. For analysis models
+with strong interactions among incomplete variables no method of the comparison
+gave valid intervals; draw mode at least halved the bias of \CRANpkg{mice}
+there and still under-covered.
+
+\emph{Cost.} Version 1.2.0 is 5 to 16 times faster than its predecessor, and one
+point imputation in the core grid took 7
+times as long as \CRANpkg{missRanger} at \(n = 500\) and
+2 times as long at
+\(n = 2000\).
+The runtime grows slowly with the number of rows, so that at \(n = 10000\) a point
+imputation was faster than \CRANpkg{missRanger}, and about proportionally with the
+number of columns; on wide tables (\(p \geq 50\) at \(n = 1000\)) the forests were
+both faster and more accurate.
+Draw mode costs about 4 times a point imputation per completed
+data set, because every replicate refits all networks on a bootstrap sample in
+every sweep. Among the settings, the starting values and the number of sweeps
+moved the accuracy more than the size of the networks did.
+
+\emph{Compositional data.} For rounded zeros the specialised model-based imputers
+stay more accurate \citep{templ2021}; \CRANpkg{deepImp} adds a neural path within
+the same engine. Among its three censoring rules, the expectation rule keeps
+every imputed value below the detection limit without piling values up at the
+limit, and it gave the smallest Aitchison distance at every rate.
+
+Several limitations bound the scope, and most have a clear remedy. There is no
+ordinal head, so ordered factors are imputed as nominal; a cumulative-logit
+output layer fits the existing classification-head contract and is planned. No
+\texttt{predictorMatrix}-style control over the conditioning set is exposed; because
+the engine builds each predictor matrix in one place, such an argument is a
+contained extension. The training history keeps the epochs and the best
+validation loss of every fit, but not the per-epoch learning curves, which a
+callback in the training loop could record. Bit-exact reproducibility holds only
+for the \CRANpkg{torch} backend at \texttt{dropout\ =\ 0} with a fixed number of threads,
+because the dropout masks are not fully pinned by the seed in the current
+\CRANpkg{torch} build; users who need exact reruns set \texttt{dropout\ =\ 0}, as in the
+draw-mode example above. Draw mode is not combined with warm starts by default,
+because their effect on the between-imputation variance is not yet evaluated,
+and its intervals were valid only for analysis models that are additive in the
+incomplete variables. A single run depends on the seed more than a forest does,
+with a seed standard deviation of the NRMSE three to four times as large, and
+the default of three sweeps is a convention that the sensitivity study does not
+favour over one sweep. GPU training is available through \texttt{device} and was not
+timed for this article.
+The real-data evidence rests on two data sets, which the synthetic designs of the
+evaluation complement. Finally, the present losses are non-robust to cellwise outliers by design; a
+cellwise-robust variant is the subject of separate work.
+
+\section{Computational details}\label{computational-details}
+
+The article describes \CRANpkg{deepImp} 1.2.0 as released on CRAN. The
+reproducibility chain is as follows. The usage chunks are shown with their code,
+and their real console output is read back from committed text files under
+\texttt{cache/} (regenerated by \texttt{scripts/precompute.R} on a machine with a working
+\CRANpkg{torch} backend). Every table, figure and number of the case studies and
+the evaluation renders live from \texttt{benchmark/v3/paper\_results.rds}, which
+\texttt{benchmark/v3/paper\_tables.R} collects from the result files of the studies.
+Each study is one script in \texttt{benchmark/v3/} on a common sharded runner, and the
+README of that folder records the design, the expectations written down before
+each run, the run commands and every outcome. The simulation studies ran on a
+Linux server (Ubuntu 24.04, R 4.3.3, \CRANpkg{torch} 0.17.0 with the CPU build
+of libtorch) with one thread per process and 16 processes in parallel; the first
+inference study, the comparison of versions, the thread comparison and the
+censoring-rule study ran on an Apple M1 Max laptop under R 4.5.2. Runtimes are
+therefore comparable within a study and not across studies. Exact
+reproducibility from the same \texttt{seed} holds for the \CRANpkg{torch} backend on a
+single CPU thread with \texttt{dropout\ =\ 0}; the evaluation uses the default
+\texttt{dropout\ =\ 0.1}, so a rerun reproduces the deepImp results up to small
+run-to-run variation, and the tree-based competitors likewise differ slightly
+between the two machines.
+
+\begin{verbatim}
+#> R version: 4.5.2
+#> Platform : aarch64-apple-darwin20
+#> Packages :
+#>    deepImp 1.2.0
+#>    torch 0.16.3
+#>    nnet 7.3-20
+#>    VIM 7.5.1
+#>    robCompositions 2.6.0
+#>    mice 3.19.0
+#>    keras3 1.5.1
+\end{verbatim}
+
+\bibliography{deepImp.bib}
+
+\address{%
+Matthias Templ\\
+University of Applied Sciences and Arts Northwestern Switzerland (FHNW)\\%
+School of Business, Institute for Competitiveness and Communication\\ Riggenbachstrasse 16, 4600 Olten, Switzerland\\
+%
+%
+\textit{ORCiD: \href{https://orcid.org/0000-0002-8638-5276}{0000-0002-8638-5276}}\\%
+\href{mailto:matthias.templ@fhnw.ch}{\nolinkurl{matthias.templ@fhnw.ch}}%
+}

@@ -1,0 +1,916 @@
+% !TeX root = RJwrapper.tex
+\title{tidyfinance: Transparent Factor Construction for Empirical Asset Pricing}
+
+
+\author{by Christoph Frey, Christoph Scheuch, Stefan Voigt, and Patrick Weiss}
+
+\maketitle
+
+\abstract{%
+The R package tidyfinance provides research infrastructure for the empirical asset pricing data workflow, which turns raw accounting and return data into factor portfolios for asset pricing tests, portfolio allocation, and the design of trading strategies. The package exposes every construction decision as a configurable parameter with a documented default based on established conventions. A unified download\_data() interface covers Wharton Research Data Services (CRSP and Compustat), Ken French's Data Library, the Federal Reserve Economic Data, and other providers, applying provider-specific cleaning. Modular functions automate fiscal-year lagging, breakpoint computation, and portfolio aggregation, so that a default call reproduces standard practice while overriding any default takes a single argument. We illustrate the package by reproducing the asset growth factor of Cooper, Gulen, and Schill (2008) end to end from raw data, and by varying construction choices to show how they move the resulting premium.
+}
+
+\section{Introduction}\label{sec:intro}
+
+Factor returns enter empirical asset pricing tests, optimal portfolio allocation, and risk-management decisions. Constructing them typically involves a three-stage pipeline: data acquisition, usually downloading and cleaning raw return and accounting data from the Center for Research in Security Prices (CRSP) and Compustat; variable construction, including appropriate lags to avoid look-ahead bias; and portfolio sorting, where securities are assigned to portfolios based on characteristics. Each stage involves consequential design choices such as how to handle delistings, which fiscal-year lag to apply, where to set breakpoints, and whether portfolios should be equal- or value-weighted. Few pipelines are standardized, and fewer still ship with executable code. Therefore, reproducing or extending a factor series often starts with reconstructing the pipeline from scratch, making verification difficult when the original implementation is unavailable.
+
+No widely adopted tool covers this upstream workflow end to end. Ken French's Data Library \citep{fama.2023}, the most popular factor source, publishes returns without the code that produced them. Projects that do publish code \citep{chen.2022, jensen.2023, dickerson.2023} release fixed scripts rather than configurable functions, and PyBondLab \citep{rossetti.2026} exposes portfolio sorts for corporate bonds but leaves data acquisition and cleaning to the user. Yet construction choices matter: \citet{walter.2024} and \citet{soebhag.2024} show that they materially change the outcome of portfolio sorts. Existing R packages for quantitative finance work downstream, on price and return panels that the user must already have. Between raw data and standard asset pricing tests sits an opaque layer in which construction choices accumulate silently.
+
+This paper introduces \CRANpkg{tidyfinance} \citep{tidyfinance}, an R package on CRAN that exposes each stage of the pipeline as configurable code with a dedicated interface. A unified \texttt{download\_data()} function cleans, aligns, and harmonizes panels from Wharton Research Data Services (WRDS), Ken French's Data Library, Federal Reserve Economic Data (FRED), and 10 other providers. The WRDS panels cover CRSP, Compustat, the Trade Reporting and Compliance Engine (TRACE), and the Mergent Fixed Income Securities Database (FISD). Composable helpers then automate fiscal-year lagging, breakpoint computation, and portfolio aggregation. Every construction choice is exposed as a function argument with a default that follows established convention (for instance, value weights and the Fama-French fiscal-year lag). A default call reproduces standard practice; overriding any default takes one argument.
+
+We illustrate the package by reproducing a version of the asset growth factor of \citet{cooper.2008} end to end from raw CRSP and Compustat data, then varying any construction choice with a single-argument change. The package operationalizes the workflow developed in the open-access textbook \emph{Tidy Finance with R} \citep{scheuch.2023}, which presents each step in tutorial form with inline scripts. The contribution of this paper is \CRANpkg{tidyfinance} itself: a unified, configurable, tested, and versioned R package for this workflow. Where the book teaches a reader how to assemble the pipeline from scratch, the package supplies it as a single package that researchers can install, call, audit, and reuse without rebuilding the underlying code.
+
+\section{Background and related work}\label{sec:background}
+
+The R ecosystem for empirical asset pricing splits into three groups. Each addresses a particular part of the workflow and leaves the rest to the user.
+
+\textbf{Data-acquisition packages.} Several R packages retrieve data sources common in asset pricing, but none covers the WRDS-CRSP-Compustat panel or the cleaning, alignment, and survivorship conventions the literature requires. \CRANpkg{frenchdata} \citep{frenchdata.2021} downloads and parses the archives of Ken French's Data Library. \CRANpkg{quantmod} \citep{ryan.2025} and \CRANpkg{tidyquant} \citep{dancho.2026} cover price series from Yahoo Finance, FRED, and Tiingo, and \CRANpkg{Rblpapi} \citep{armstrong.Rblpapi} queries the Bloomberg terminal. None of them implements a factor-construction step.
+
+\textbf{Downstream analysis packages.} Once a cleaned panel is in hand, several packages support analysis. \CRANpkg{PerformanceAnalytics} \citep{peterson.2026} computes performance and risk metrics for return series. \CRANpkg{fPortfolio} \citep{wuertz.fPortfolio} covers portfolio optimization. \CRANpkg{RQuantLib} \citep{eddelbuettel.RQuantLib} interfaces with QuantLib for derivative pricing. \CRANpkg{highfrequency} \citep{boudt.highfrequency} cleans intraday trade-and-quote panels and implements microstructure-volatility estimators. Each of these tools assumes that the panel of returns and factors is already constructed; none implements a factor-construction layer.
+
+\textbf{Factor data releases.} A group of projects publishes \emph{factor return series} directly. Ken French's Data Library \citep{fama.2023} supplies the canonical \citet{fama.1993} three- and five-factor returns and dozens of sorted portfolios, but documents construction in prose only and provides no associated code. \citet{akey.2026} show that these series change retroactively as the underlying method is revised, so that the factor returns a researcher obtains depend on \emph{when} they were downloaded, with material effects on mutual-fund performance and cross-sectional asset pricing tests. Three more recent projects pair the published factor data with the construction script that produced it. \citet{hou.2020} replicate 452 anomalies and find that most fail to clear conventional significance once microcaps are down-weighted with NYSE breakpoints and value-weighted returns. The Open Source Cross-Sectional Asset Pricing repository \citep{chen.2022} responds by publishing per-anomaly construction scripts alongside the resulting 212 long-short returns. The Open Source Bond Asset Pricing project \citep{dickerson.2023} does the same for corporate bond factors. \citet{jensen.2023} provide the Global Factor Data of 153 long-short factors across 93 countries, together with the construction code in Python. These projects let a reader inspect how each factor was built and reproduce its returns, but two limitations remain. First, none of these releases exposes its pipeline as a callable API. A user who wants the asset growth factor rebalanced in January instead of July, or formed on NYSE-plus-NASDAQ breakpoints, or computed on a different fiscal-year lag, must fork the published script and edit it by hand. Second, the factor returns are frozen at the release date, with no in-workflow path to refresh them as new observations arrive or as a researcher's design choices evolve.
+
+\textbf{\CRANpkg{tidyfinance} fills this gap:} the package supplies the cleaned WRDS-CRSP-Compustat panel that data-acquisition packages do not produce and exposes the factor-construction pipeline that downstream analysis packages assume to be in hand. One \texttt{download\_data()} call returns a cleaned WRDS-CRSP-Compustat panel; further functions implement the full factor-construction pipeline (fiscal-year lagging, breakpoint computation, portfolio sorting, long-short aggregation) as a chain of composable steps whose arguments cover the construction choices that vary across studies in the literature above. Two design principles, both inherited from \citet{scheuch.2023}, guide the API. First, each construction decision is \emph{transparent}: it appears as a configurable parameter with a documented default, in line with the tidy tools principles of \citet{wickham.2023}. Second, the pipeline is \emph{modular} by design: each construction step is implemented as a narrowly scoped function with clearly defined inputs and outputs. Researchers can therefore either chain these functions into a complete factor-construction workflow or reuse individual components within their own pipelines.
+
+\textbf{Factor-construction software outside R.} PyBondLab \citep{rossetti.2026}, a Python package on PyPI since July 2024 and developed alongside the Open Source Bond Asset Pricing project, implements portfolio sorts for corporate bonds as a callable API. Like \CRANpkg{tidyfinance}, it offers single and double sorts with staggered rebalancing over overlapping holding periods. Beyond \CRANpkg{tidyfinance}, it sorts bonds within each issuer, forms factors on many signals in a single call, and reports portfolio turnover. Its banding option lowers that turnover by keeping a bond in its previous portfolio unless its new portfolio rank differs by a set number of portfolios. \CRANpkg{tidyfinance} differs in three respects. First, it integrates data acquisition and cleaning, so that the pipeline starts from raw WRDS panels rather than a user-supplied panel. Second, it targets equities and exposes equity-specific construction choices such as capped value weights and industry and earnings screens. Third, it pairs portfolio sorts with Fama-MacBeth regressions. The two packages thus complement each other across asset classes and languages.
+
+\section{Package overview}\label{sec:overview}
+
+\subsection{Installation and setup}\label{sec:installation}
+
+You can install the released version of \CRANpkg{tidyfinance} \href{https://cran.r-project.org/package=tidyfinance}{from CRAN} via:
+
+\begin{verbatim}
+install.packages("tidyfinance")
+\end{verbatim}
+
+To install the development version of \CRANpkg{tidyfinance} from \href{https://github.com/tidy-finance/r-tidyfinance}{GitHub}, first install \CRANpkg{remotes}, then run:
+
+\begin{verbatim}
+install.packages("remotes")
+remotes::install_github("tidy-finance/r-tidyfinance")
+\end{verbatim}
+
+Once installed, load the package with:
+
+\begin{verbatim}
+library("tidyfinance")
+\end{verbatim}
+
+\begin{verbatim}
+#> Warning: package 'tidyfinance' was built under R version 4.5.2
+\end{verbatim}
+
+\subsection{Design and workflow}\label{sec:design}
+
+The empirical asset pricing workflow decomposes into three stages: data acquisition, variable construction, and portfolio sorting. Each stage involves dozens of small decisions: sample filters, cleaning rules, rebalancing conventions, and breakpoint definitions. Table \ref{tab:functions} catalogs the user-facing functions exported by \CRANpkg{tidyfinance}, grouped by workflow stage. The remainder of this section walks through them in narrative order.
+
+\begingroup\small
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.0}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\linewidth - 2\tabcolsep) * \real{0.3805}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 2\tabcolsep) * \real{0.6195}}@{}}
+\caption{\label{tab:functions} User-facing functions in \CRANpkg{tidyfinance}, grouped by workflow stage. Functions whose first argument is a panel chain naturally via the native pipe \protect\texttt{\textbar{}\textgreater{}}; \protect\texttt{filter\_options()}, \protect\texttt{breakpoint\_options()}, \protect\texttt{portfolio\_sort\_options()}, and \protect\texttt{data\_options()} (explained in detail below) bundle the configurable arguments for the sorting helpers.}\tabularnewline
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Function
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Purpose
+\end{minipage} \\
+\midrule\noalign{}
+\endfirsthead
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Function
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Purpose
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\emph{Data acquisition} & \\
+\texttt{download\_data()} & Retrieves and cleans a panel from supported data providers. \\
+\texttt{set\_wrds\_credentials()} & Stores WRDS username and password in \texttt{.Renviron} for subsequent
+calls. \\
+\begin{minipage}[t]{\linewidth}\raggedright
+\rule{0pt}{3ex}
+
+\emph{Variable construction}
+\end{minipage} & \\
+\texttt{add\_lagged\_columns()} & Attaches the most recent observed value within a configurable
+look-back window, with optional Fama-French timing. \\
+\texttt{join\_lagged\_values()} & Merges lagged values from a source panel into a target panel using
+the same windowing logic. \\
+\texttt{winsorize()} & Replaces values outside the \(q\)-th and \((1-q)\)-th percentiles with
+the corresponding quantile. \\
+\texttt{trim()} & Sets values outside the \(q\)-th and \((1-q)\)-th percentiles to \texttt{NA}. \\
+\texttt{compute\_rolling\_value()} & Applies an aggregation function over a calendar-time rolling
+window. \\
+\texttt{filter\_sorting\_data()} & Applies the sample filters bundled in \texttt{filter\_options()}. \\
+\begin{minipage}[t]{\linewidth}\raggedright
+\rule{0pt}{3ex}
+
+\emph{Portfolio sorting}
+\end{minipage} & \\
+\texttt{compute\_breakpoints()} & Computes quantile cutoffs from a cross-section, optionally
+restricted by exchange or by minimum market-cap quantile. \\
+\texttt{assign\_portfolio()} & Maps each observation to a portfolio integer using supplied or
+computed breakpoints. \\
+\texttt{compute\_portfolio\_returns()} & Forms portfolios with monthly, annual, or staggered rebalancing and
+returns equal-, value-, and capped-value-weighted return panels. \\
+\texttt{compute\_long\_short\_returns()} & Computes the top-minus-bottom or bottom-minus-top spread from
+the output of \texttt{compute\_portfolio\_returns()}. \\
+\texttt{implement\_portfolio\_sort()} & Wraps filtering, breakpoint computation, assignment, and
+aggregation into a single call for univariate and bivariate sorts. \\
+\begin{minipage}[t]{\linewidth}\raggedright
+\rule{0pt}{3ex}
+
+\emph{Estimation}
+\end{minipage} & \\
+\texttt{estimate\_fama\_macbeth()} & Runs cross-sectional ordinary least squares (OLS) regressions each
+period and aggregates into average risk premia with prewhitened
+\citet{newey.1987} standard errors and the \citet{newey.1994} bandwidth. \\
+\texttt{estimate\_betas()} & Estimates rolling-window factor betas (e.g., CAPM) for each asset. \\
+\texttt{estimate\_model()} & Fits a linear model from a formula string and returns its
+coefficients as a single-row data frame, one column per coefficient. \\
+\end{longtable}
+
+\endgroup
+
+\subsection{Data acquisition}\label{sec:data-access}
+
+\CRANpkg{tidyfinance} exposes one interface, \texttt{download\_data()}, to 334 datasets: equity returns, fixed-income transactions, macroeconomic predictors, index constituents, and more. Table \ref{tab:data-sources} lists all available sources. \texttt{list\_supported\_datasets()} returns the full catalog programmatically.
+
+\begingroup\small
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.0}
+
+\begin{longtable}[]{@{}
+  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.1717}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.3333}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.1010}}
+  >{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.3737}}@{}}
+\caption{\label{tab:data-sources} Data sources available via \protect\texttt{download\_data()} in \CRANpkg{tidyfinance}. The last column gives example arguments: the \protect\texttt{domain} and, where needed, the \protect\texttt{dataset} or another selecting argument, e.g., \protect\texttt{download\_data(domain\ =\ "WRDS",\ dataset\ =\ "crsp\_monthly")}. For every dataset with a time dimension, the same \protect\texttt{start\_date} and \protect\texttt{end\_date} arguments subset the returned panel to a user-specified window. Freq. lists the available data frequencies: D = daily, W = weekly, M = monthly, Q = quarterly, A = annual, I = intraday (trade-level or 5-second snapshots), D--A = native frequency of each series, -- = no time dimension.}\tabularnewline
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Source
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Description
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Freq.
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+\texttt{download\_data()} arguments
+\end{minipage} \\
+\midrule\noalign{}
+\endfirsthead
+\toprule\noalign{}
+\begin{minipage}[b]{\linewidth}\raggedright
+Source
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Description
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+Freq.
+\end{minipage} & \begin{minipage}[b]{\linewidth}\raggedright
+\texttt{download\_data()} arguments
+\end{minipage} \\
+\midrule\noalign{}
+\endhead
+\bottomrule\noalign{}
+\endlastfoot
+\multicolumn{4}{@{}>{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.9798} + 6\tabcolsep}@{}}{%
+\emph{Public data sources}} \\
+Ken French's
+Data Library & 297 Fama-French factor models,
+portfolios, and industry
+classifications & D/W/M & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "Fama-French"},\\
+\texttt{dataset\ =\ "Fama/French\ 3\ Factors"}\strut
+\end{minipage} \\
+Global Q & \leavevmode \citet{hou.2021} q5
+factor model (market, size,
+investment, ROE, expected
+growth) & D/W/M/
+Q/A & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "Global\ Q"},\\
+\texttt{dataset\ =\ "factors\_q5\_monthly"}\strut
+\end{minipage} \\
+Stambaugh-Yuan & \leavevmode \citet{stambaugh.2017}
+mispricing factors (MGMT,
+PERF) & D/M & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "Stambaugh-Yuan"},\\
+\texttt{dataset\ =\ "monthly"}\strut
+\end{minipage} \\
+Pastor-
+Stambaugh & \leavevmode \citet{pastor.2003}
+traded and non-traded
+liquidity factors & M & \texttt{domain\ =\ "Pastor-Stambaugh"} \\
+Global Factor
+Data & \leavevmode \citet{jensen.2023} 153
+long-short factors across 93
+countries & D/M & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "Global\ Factor\ Data"},\\
+\texttt{dataset\ =\ "factors"}\strut
+\end{minipage} \\
+Goyal-Welch
+Predictors & Macroeconomic return
+predictors & M/Q/A & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "Goyal-Welch"},\\
+\texttt{dataset\ =\ "monthly"}\strut
+\end{minipage} \\
+FRED & St.~Louis Fed economic time
+series (GDP, CPI, etc.) & D--A & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "FRED"},\\
+\texttt{series\ =\ "GDP"}\strut
+\end{minipage} \\
+FRED-MD and
+FRED-QD & Macroeconomic panels
+\citep{mccracken.2016, mccracken.2021}, including
+real-time vintages & M/Q & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "FRED"},\\
+\texttt{dataset\ =\ "FRED-MD"}\strut
+\end{minipage} \\
+Damodaran & \leavevmode \citet{damodaran.2026}
+cost of capital by industry
+and region & A & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "Damodaran"},\\
+\texttt{dataset\ =\ "wacc"}\strut
+\end{minipage} \\
+Yahoo Finance & Historical price data with
+adjusted close for any ticker & D & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "Stock\ Prices"},\\
+\texttt{symbols\ =\ "AAPL"}\strut
+\end{minipage} \\
+Index
+Constituents & Current members of major
+equity indexes (S\&P 500,
+Russell, etc.) & -- & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "Index\ Constituents"},\\
+\texttt{index\ =\ "DAX"}\strut
+\end{minipage} \\
+Open Source
+Asset Pricing & 212 monthly asset pricing
+signals and anomalies & M & \texttt{domain\ =\ "Open\ Source\ Asset\ Pricing"} \\
+High-Frequency & Aggregated order book
+snapshots for S\&P 500
+constituents constructed by
+\citet{menkveld.2026} & I & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "Tidy\ Finance"},\\
+\texttt{dataset\ =\ "high\_frequency\_sp500"}\strut
+\end{minipage} \\
+Risk-Free Rate & Risk-free rates derived from
+FRED T-bill series by
+\CRANpkg{tidyfinance} & D/M & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "Tidy\ Finance"},\\
+\texttt{dataset\ =\ "risk\_free"}\strut
+\end{minipage} \\
+Factor Library & Precomputed factor returns
+hosted on Hugging Face & M & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "Tidy\ Finance"},\\
+\texttt{dataset\ =\ "factor\_library"}\strut
+\end{minipage} \\
+\multicolumn{4}{@{}>{\raggedright\arraybackslash}p{(\linewidth - 6\tabcolsep) * \real{0.9798} + 6\tabcolsep}@{}}{%
+\begin{minipage}[t]{\linewidth}\raggedright
+\rule{0pt}{3ex}
+
+\emph{WRDS (subscription required)}
+\end{minipage}} \\
+CRSP & Stock returns, market cap,
+listing exchange, industry
+information & D/M & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "WRDS"},\\
+\texttt{dataset\ =\ "crsp\_monthly"}\strut
+\end{minipage} \\
+Compustat & Financial statements & Q/A & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "WRDS"},\\
+\texttt{dataset\ =\ "compustat\_annual"}\strut
+\end{minipage} \\
+CCM Links & CRSP-Compustat linking table
+(\texttt{permno} to \texttt{gvkey}) & -- & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "WRDS"},\\
+\texttt{dataset\ =\ "ccm\_links"}\strut
+\end{minipage} \\
+FISD & Mergent Fixed Income
+Securities Database & -- & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "WRDS"},\\
+\texttt{dataset\ =\ "fisd"}\strut
+\end{minipage} \\
+TRACE & Corporate bond transactions
+\citet{dicknielsen.2009} cleaned & I & \begin{minipage}[t]{\linewidth}\raggedright
+\texttt{domain\ =\ "WRDS"},\\
+\texttt{dataset\ =\ "trace\_enhanced"}\strut
+\end{minipage} \\
+\end{longtable}
+
+\endgroup
+
+A first illustration uses only public data. A single call downloads and parses the Fama-French three-factor data from Ken French's Data Library:
+
+\begin{verbatim}
+ff_factors <- download_data(
+  domain = "Fama-French",
+  dataset = "Fama/French 3 Factors",
+  start_date = "1972-01-01",
+  end_date = "2024-12-31"
+)
+\end{verbatim}
+
+The \texttt{start\_date} and \texttt{end\_date} arguments generalize across every dataset type in Table \ref{tab:data-sources} that supports a time dimension.
+
+Public data still require nontrivial cleaning. Ken French's files, for instance, code missing values as \(-99.99\) or \(-999\), report returns in percent, use column labels such as \texttt{Mkt-RF}, and store dates as \texttt{YYYYMM} integers. \texttt{download\_data()} turns the codes into \texttt{NA}, rescales returns to decimals, renames the columns (e.g., \texttt{mkt\_excess}), and returns a proper \texttt{date} column. Similarly, with \texttt{domain\ =\ "Goyal-Welch"}, \texttt{download\_data()} parses the raw spreadsheet of the \citet{goyal.2008} predictors at monthly, quarterly, or annual frequency (set via \texttt{dataset}) and constructs the standard equity-premium predictors, such as the log dividend-price ratio (\texttt{dp}), the term spread (\texttt{tms}), and the default-yield spread (\texttt{dfy}).
+
+For empirical asset pricing work, WRDS is the common source of return and accounting panels. WRDS data are proprietary and require an institutional subscription and credentials. \CRANpkg{tidyfinance} handles this setup once, providing a helper for storing credentials for subsequent connections. \texttt{set\_wrds\_credentials()} prompts for the username and password and stores them in a project-specific or global \texttt{.Renviron} file, and asks the user to add \texttt{.Renviron} to \texttt{.gitignore} to prevent credential leakage. Subsequent \texttt{download\_data()} calls open the database connection automatically. Credentials alone do not suffice: before the first connection, users must enroll in WRDS two-factor authentication (2FA) and accept the WRDS terms of use on the WRDS website. With push notifications enabled, each connection then triggers a 2FA push to the registered device; once approved, the connection proceeds normally. Without push, a successful 2FA login on the WRDS website from the same IP address authorizes connections from that address for 30 days. The help page \texttt{?get\_wrds\_connection} lists the full setup checklist.
+
+\texttt{download\_data()} applies standard cleaning conventions following \citet{bali.2016} and \citet{scheuch.2023} automatically. For CRSP monthly data, the function restricts the universe to common equity securities listed on NYSE, AMEX (now NYSE American), or NASDAQ. It computes market capitalization as shares outstanding times price, constructs a one-month market capitalization lag for portfolio weights, and maps listing exchange codes and Standard Industrial Classification (SIC) codes to readable labels. Excess returns are raw returns minus a risk-free rate that \CRANpkg{tidyfinance} constructs from FRED by splicing the 3-month Treasury bill secondary-market rate (pre-2001) with the 4-week Treasury bill secondary-market rate (from 2001 onward). The spliced series is hosted on Hugging Face and refreshed monthly by a scheduled GitHub Actions workflow. The function drops observations with missing returns or market capitalization, and incorporates delisting returns directly, eliminating the need for a separate adjustment. The function defaults to the CRSP 2.0 (CIZ) layout first introduced in July 2022. Alternatively, passing \texttt{version\ =\ "v1"} returns the legacy (SIZ) layout, which ends in December 2024. \citet{schwarz.2026} document that the move to CIZ rewrites a nontrivial share of historical monthly returns through a changed dividend reinvestment assumption, yet find that average premia and their significance are largely unaffected.
+
+For Compustat annual data, \texttt{download\_data()} restricts to industrial-format consolidated statements and retains only the most recent observation per firm-year. Following \citet{fama.1992}, it constructs book equity in priority order: stockholders' equity when available, else common equity plus preferred stock, else total assets minus total liabilities. The function adds back deferred taxes and investment tax credits, and subtracts the book value of preferred stock.
+
+For TRACE corporate bond transactions, \texttt{download\_data()} applies the Dick-Nielsen cleaning protocol \citep{dicknielsen.2009} to remove cancellations, corrections, and reversals before returning the trade panel.
+
+Across \texttt{download\_data()}, every returned panel exposes a single \texttt{date} column of \texttt{\textless{}date\textgreater{}} type, regardless of source. Joining observations from different providers therefore reduces to an equality join on \texttt{date} without manual format conversion. The convention is the same across frequencies: daily observations return the trading date, monthly observations the first calendar day of the reference month (regardless of whether it was a trading day), and quarterly and annual observations the first day of the fiscal period-end month as reported by the original source. For Compustat, the latter is the firm's fiscal period-end (\texttt{datadate}). Macroeconomic series from FRED keep their original observation dates. Where the underlying source uses an internal date that differs from this convention, \CRANpkg{tidyfinance} preserves it as an auxiliary column: CRSP 2.0 monthly returns, for example, retain the trading-date \texttt{mthcaldt} as \texttt{calculation\_date} alongside the harmonized \texttt{date}.
+
+\subsection{Variable construction}\label{sec:variable-construction}
+
+Most predictive variables in asset pricing studies use lagged information so that, for example, portfolio formation in month \(t\) uses only data observable at the end of month \(t-1\). \texttt{add\_lagged\_columns()} automates the required lagging procedure. For each row in the data, it looks back over a configurable window and attaches the most recent observed value of the chosen columns. By default (\texttt{ff\_adjustment\ =\ FALSE}), the window is bounded by \texttt{lag} (the minimum delay between observation and use) and \texttt{max\_lag} (the maximum delay before a stale value is treated as missing). Within this window, the function picks the most recent value, skipping missing values if \texttt{drop\_na\ =\ TRUE}, as needed for monthly panels whose accounting columns are only filled at fiscal year-ends; if no observation falls in the window, the lagged column takes \texttt{NA}.
+
+The second mode, enabled by \texttt{ff\_adjustment\ =\ TRUE}, implements the Fama-French convention \citep{fama.1993}. The convention assumes accounting variables for fiscal year \(t-1\) become public information by June of year \(t\), then uses them for portfolio formation from July of \(t\) through June of \(t+1\). This timing produces a step-function lag that updates once per year at the June/July boundary, regardless of the underlying fiscal year-end, and ignores \texttt{lag} and \texttt{max\_lag}. The two modes differ: with a 7-month lag, a firm with a June year-end updates in January, but under the convention it updates in July, like a firm with a December year-end. If a fiscal year is missing, the lag window drops the old value 18 months after its fiscal year-end, while the convention drops it at the next July.
+
+\texttt{join\_lagged\_values()} applies the same logic, including \texttt{ff\_adjustment}, when it merges lagged values from one data frame into another with a different frequency, for example, annual accounting data into a monthly return panel.
+
+A handful of additional helpers cover routine operations that recur across empirical studies. \texttt{winsorize()} and \texttt{trim()} handle outliers in cross-sectional variables: the former symmetrically replaces values below the \(q\)-th and above the \((1-q)\)-th percentile with the corresponding quantile values, while the latter sets them to \texttt{NA}. \texttt{estimate\_model()} fits a linear model from a formula string and returns the coefficients as a tidy data frame, which composes naturally with \texttt{group\_by()} for grouped or rolling regressions such as estimating time-series factor exposures stock by stock via \texttt{estimate\_betas()}. \texttt{compute\_rolling\_value()} applies an arbitrary aggregation function over a rolling window defined in calendar time rather than row counts, accommodating irregular observation frequencies and missing periods. \texttt{filter\_sorting\_data()} screens a panel before sorting, dropping observations that fail the sample filters bundled in a \texttt{filter\_options()} object, such as financial or utility firms or stocks below a minimum price or size. By default, it reports how many observations each filter removes, which \texttt{quiet\ =\ TRUE} suppresses.
+
+\subsection{Portfolio sorting}\label{sec:portfolio-sorting}
+
+A portfolio sort groups stocks each period into ordered portfolios according to the level of a sorting variable. The boundaries between portfolios are called \emph{breakpoints}: numeric cutoffs of the sorting variable that determine which portfolio a stock joins. A quintile sort on size, for instance, has four breakpoints at the 20th, 40th, 60th, and 80th percentiles of the cross-sectional market-capitalization distribution. Common sorting variables include size (measured as market capitalization), beta, book-to-market, and momentum. The long-short return between the extreme portfolios is interpreted as a factor-mimicking strategy and serves as the basis for tests of whether the sorting variable forecasts future returns. Portfolio sorts are among the most widely used tools in empirical asset pricing \citep{bali.2016}. We expose the procedure through four composable building blocks plus a one-call wrapper.
+
+\texttt{compute\_breakpoints()} takes a cross-section and a sorting variable and returns the numeric cutoffs that define the portfolio boundaries. The user supplies either a number of portfolios (for example, five for quintiles) or an explicit vector of percentiles, but not both. A \texttt{breakpoints\_exchanges} argument restricts the universe used to compute breakpoints. The standard convention is NYSE-listed stocks only, which prevents the large cross-section of small NASDAQ-listed firms from dominating the breakpoints \citep{fama.1993}. A related \texttt{breakpoints\_min\_size\_threshold} argument excludes stocks below a market-cap quantile from the breakpoint computation, which size-related sorts often require because microcaps would otherwise distort the cutoffs. A \texttt{smooth\_bunching} flag handles cases where the sorting variable takes the same value for many observations at the bottom or top of the distribution, so that the lowest (or highest) quantile breakpoints coincide. Without intervention, all tied observations would land in a single boundary portfolio while neighboring portfolios remain empty. When \texttt{smooth\_bunching\ =\ TRUE}, the function assigns the bunched observations to the boundary portfolio and recomputes the remaining breakpoints on the subset of observations strictly inside the boundary value, restoring well-defined cutoffs for the interior portfolios.
+
+\texttt{assign\_portfolio()} maps each observation to a portfolio integer and uses breakpoints supplied either directly or via a breakpoint-computing function (defaulting to \texttt{compute\_breakpoints()}). In practice, \texttt{assign\_portfolio()} is called separately for each rebalancing date, so that portfolios are reformed each period rather than fixed once for the whole sample.
+
+\texttt{compute\_portfolio\_returns()} ties the lower-level pieces together. Given a panel of stock data, one or two sorting variables, a sorting method, and \texttt{breakpoint\_options}, it handles rebalancing, breakpoint computation, portfolio assignment, and return aggregation. It then returns a complete panel of portfolio returns. For each portfolio-date the function reports three return measures: equal-weighted, value-weighted using \texttt{mktcap\_lag} as the weight, and capped value-weighted \citep{jensen.2023}. Following \citet{jensen.2023}, the capped version caps each stock's market capitalization at the \texttt{cap\_weight} percentile of NYSE stocks on each date (default \texttt{0.8}, the 80th percentile), which prevents a few megacap firms from dominating the portfolio. A \texttt{min\_portfolio\_size} argument sets the minimum number of constituents below which the corresponding return is set to \texttt{NA}. An optional \texttt{rebalancing\_month} argument switches from period-by-period rebalancing to annual rebalancing in the specified month. Portfolios formed in that month are then held constant for the following twelve months. Alternatively, \texttt{holding\_period} and \texttt{skip} implement staggered rebalancing: portfolios are formed every period, and each cohort is held for \texttt{holding\_period} periods, starting \texttt{skip} periods after formation, so that overlapping cohorts are averaged as in \citet{jegadeesh.1993}.
+
+The function supports three sorting schemes, illustrated in Figure \ref{fig:illustrate-portfolio-helper}. A \emph{univariate} sort uses a single variable. An \emph{independent bivariate} sort computes breakpoints on each variable separately and intersects the resulting bins to produce a two-way grid. A \emph{dependent bivariate} sort first partitions the cross-section by the secondary (control) variable and then re-sorts within each bucket on the main variable, which is the appropriate choice when the second variable is treated as a control rather than as an independent dimension of variation. For bivariate sorts, returns are averaged over the secondary variable so that only the main-variable portfolios are returned.
+
+\begin{figure}
+
+{\centering \includegraphics[width=0.9\linewidth,alt={Three scatterplots of a simulated cross-section showing univariate, independent bivariate, and dependent bivariate portfolio assignments, with asset-growth rank on the horizontal axis and size rank on the vertical axis.}]{tidyfinance_files/figure-latex/illustrate-portfolio-helper-1} 
+
+}
+
+\caption{Portfolio sort approaches illustrated on a simulated cross-section. Each panel plots simulated observations assigned to 2 × 2 portfolios based on asset growth rank (x-axis) and size rank (y-axis), both expressed as percentiles. Colors indicate portfolio cell assignment. The univariate sort (left) assigns portfolios on asset growth alone; the independent bivariate sort (center) assigns each dimension independently; the dependent bivariate sort (right) sorts on size first, then on asset growth within size groups. Because the two variables are correlated, the independent sort yields cells of unequal size, whereas the dependent sort splits each size group evenly.}\label{fig:illustrate-portfolio-helper}
+\end{figure}
+
+\texttt{compute\_long\_short\_returns()} takes the output of \texttt{compute\_portfolio\_returns()} and computes the spread between the top and bottom portfolios. A \texttt{direction} argument controls the sign and defaults to \texttt{"top\_minus\_bottom"}. The function returns one long-short series per return measure available in the input, so the equal-weighted, value-weighted, and capped value-weighted spreads are produced together. This long-short return is the factor-mimicking spread that the asset pricing literature typically takes as the object of interest.
+
+For users who want the full pipeline in a single call, \texttt{implement\_portfolio\_sort()} wraps the four functions above. It takes a panel of stock data, one or two sorting variables, a sorting method, and a configuration object, and returns the panel of portfolio returns. The case study below pipes this panel to \texttt{compute\_long\_short\_returns()} to obtain the long-short factor series. The lower-level functions remain available for custom workflows that need finer control over breakpoints, weighting, or rebalancing.
+
+\section{A case study in factor construction}\label{sec:ag}
+
+We walk through the construction of the asset growth factor from raw CRSP and Compustat data to long-short portfolio returns, applying each stage of Table \ref{tab:functions} in turn.
+
+Load \CRANpkg{tidyfinance} together with a minimal set of supporting packages: \CRANpkg{dplyr} \citep{dplyr} for data manipulation, \CRANpkg{tidyr} \citep{tidyr} for reshaping between long and wide formats, and \CRANpkg{lubridate} \citep{lubridate} for date arithmetic.
+
+\begin{verbatim}
+library("tidyfinance")
+library("dplyr")
+library("tidyr")
+library("lubridate")
+\end{verbatim}
+
+\subsection{Data acquisition}\label{sec:data-download}
+
+Constructing the asset growth factor requires two WRDS panels: annual accounting data from Compustat to compute the asset growth signal and monthly stock returns from CRSP to translate the signal into portfolio returns.
+
+CRSP and Compustat are proprietary and require a WRDS subscription. All numbers, tables, and figures in this paper are computed from the real WRDS data with \texttt{data\_domain\ \textless{}-\ "WRDS"}.
+
+\begin{verbatim}
+data_domain <- "WRDS"
+\end{verbatim}
+
+Readers without a WRDS subscription can render the entire manuscript by setting \texttt{data\_domain\ \textless{}-\ "Pseudo\ Data"} in the chunk above. Every \texttt{download\_data()} call for the three WRDS datasets of the case study (monthly CRSP returns, annual Compustat fundamentals, and the CRSP-Compustat links) then returns simulated data from an in-package generator. The pseudo data keep the column names, data types, missingness patterns, and panel structure of the real data, so the cleaning, lagging, and sorting code runs through the same branches and every table and figure renders. They do not keep economic relations: returns are independent draws, so the long-short premia are noise. The \texttt{seed} argument makes the draws reproducible, and \texttt{n\_assets} sets the size of the cross-section (default \texttt{1000L}).
+
+\begin{verbatim}
+date_start <- as.Date("1972-01-01")
+date_end <- as.Date("2024-12-31")
+\end{verbatim}
+
+We restrict the sample to the period from 1972 onward, before which Compustat's coverage of the cross-section is sparser, and we end it in December 2024.
+
+First, we download monthly stock returns from CRSP. Setting \texttt{add\_ccm\_links\ =\ TRUE} appends CRSP-Compustat linking identifiers needed to merge with financial statement data in the next step.
+
+\begin{verbatim}
+crsp_monthly <- download_data(
+  domain = data_domain,
+  dataset = "crsp_monthly",
+  version = "v2",
+  start_date = date_start,
+  end_date = date_end,
+  add_ccm_links = TRUE,
+  quiet = TRUE
+)
+\end{verbatim}
+
+The dataset contains 3,195,812 stock-month observations for 25,369 unique stocks, covering the period from January 1st, 1972 to December 31st, 2024.
+
+Next, we download annual financial statements from Compustat.
+
+\begin{verbatim}
+compustat_annual <- download_data(
+  domain = data_domain,
+  dataset = "compustat_annual",
+  start_date = date_start,
+  end_date = date_end,
+  additional_columns = c("at", "ib"),
+  only_usd = TRUE,
+  quiet = TRUE
+) |>
+  select(gvkey, date, at, ib)
+\end{verbatim}
+
+Annual Compustat data contain 472,184 firm-year observations for 39,407 unique firms, covering the period from January 1st, 1972 to December 31st, 2024. The \texttt{additional\_columns} argument retrieves total assets (\texttt{at}) and income before extraordinary items (\texttt{ib}), needed for computing asset growth and applying an earnings filter in later steps. Setting \texttt{only\_usd\ =\ TRUE} restricts the dataset to USD-denominated stocks.
+
+\subsection{Variable construction}\label{sec:data-cleaning}
+
+We illustrate data cleaning and variable construction using asset growth (AG) as our running example. Asset growth for a firm \(i\) in year \(t\) is the year-over-year percentage change in total assets \citep{cooper.2008},
+
+\begin{equation}
+AG_{t,i} = (AT_{t,i} - AT_{t-1,i}) / AT_{t-1,i}\text{,}
+\label{eq:asset-growth}
+\end{equation}
+
+where \(AT_{t,i}\) is total assets for firm \(i\) in year \(t\) (retrieved in column \texttt{at}).
+
+The \texttt{add\_lagged\_columns()} function from \CRANpkg{tidyfinance} handles temporal alignment by creating a lagged version of total assets grouped by firm identifier (\texttt{gvkey}) with a one-year lag. Non-finite values (arising when lagged total assets are zero or missing) become \texttt{NA}.
+
+\begin{verbatim}
+sorting_variable_data <- compustat_annual |>
+  add_lagged_columns(
+    cols = "at",
+    lag = years(1),
+    by = "gvkey"
+  ) |>
+  mutate(
+    asset_growth = (at - at_lag) / at_lag,
+    asset_growth = if_else(is.finite(asset_growth), asset_growth, NA_real_)
+  ) |>
+  select(gvkey, date, asset_growth, ib)
+\end{verbatim}
+
+The call relies on two silent defaults: \texttt{max\_lag} falls back to \texttt{lag} (here one year), so only the single observation exactly one year before each row is eligible; \texttt{ff\_adjustment\ =\ FALSE}, so the look-back is the plain calendar window.
+
+\texttt{sorting\_variable\_data} contains one observation per firm-year, the natural unit for cross-sectional analysis of annual accounting variables. Asset growth is heavily right-skewed: a small number of firms with dramatic balance-sheet expansions generate extreme positive values. Table \ref{tab:ag-summary} reports the pooled cross-sectional summary alongside the time-series average, minimum, and maximum of the corresponding statistic computed cross-sectionally each year.\footnote{The pooled count of 358,056 firm-years is below the 472,184 downloaded because asset growth needs total assets in both the current fiscal year and the one exactly twelve months earlier; firm-years with missing total assets, each firm's first year, and gaps or changes in fiscal year-end all drop out.} We obtain both views with \texttt{create\_summary\_statistics()}, a \CRANpkg{tidyfinance} helper that returns the standard set of cross-sectional summary statistics for a variable: applied to the pooled (winsorized) sample for the first column and grouped by calendar year for the next three. Table \ref{tab:ag-summary} assembles the two computations side by side.
+
+\begin{verbatim}
+pooled_stats <- sorting_variable_data |>
+  drop_na(asset_growth) |>
+  mutate(asset_growth = winsorize(asset_growth, 0.01)) |>
+  create_summary_statistics(asset_growth, detail = TRUE)
+
+yearly_stats <- sorting_variable_data |>
+  drop_na(asset_growth) |>
+  group_by(year = year(date)) |>
+  mutate(asset_growth = winsorize(asset_growth, 0.01)) |>
+  ungroup() |>
+  create_summary_statistics(asset_growth, by = year, detail = TRUE)
+\end{verbatim}
+
+\begin{table}
+
+\caption{\label{tab:ag-summary}Cross-sectional summary statistics for asset growth (winsorized at the 1st and 99th percentiles). The 'Pooled' column reports the statistic computed on the entire firm-year sample. The 'Yearly' columns summarize the time series of statistic values computed cross-sectionally year by year, taking the mean, minimum, and maximum across calendar years. N is the count of firm-year observations (pooled) or per-year observations (yearly columns). The mean exceeds the median, reflecting the heavy right skew of asset growth. Sample: 1973--2024.}
+\centering
+\begin{tabular*}{\linewidth}[t]{@{\extracolsep{\fill}}lrrrr}
+\toprule
+Statistic & Pooled & Yearly Mean & Yearly Min & Yearly Max\\
+\midrule
+N & 358,056 & 6,886 & 3,808 & 9,467\\
+Mean & 0.249 & 0.261 & 0.048 & 0.889\\
+SD & 0.933 & 0.982 & 0.203 & 3.830\\
+P10 & -0.205 & -0.196 & -0.397 & -0.007\\
+P25 & -0.041 & -0.039 & -0.151 & 0.060\\
+Median & 0.061 & 0.062 & 0.001 & 0.132\\
+P75 & 0.208 & 0.210 & 0.105 & 0.370\\
+P90 & 0.609 & 0.631 & 0.253 & 1.341\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The next step uses \texttt{join\_lagged\_values()} to merge the annual sorting variables onto the monthly CRSP panel. Setting \texttt{ff\_adjustment\ =\ TRUE} implements the Fama-French convention \citep{fama.1993}: the accounting data of a fiscal year ending in calendar year \(t\) are used from July of \(t+1\) through June of \(t+2\), whatever the month of the fiscal year-end. Every firm therefore updates in July, and no lag window is needed.
+
+\begin{verbatim}
+sorting_data <- crsp_monthly |>
+  join_lagged_values(
+    new_data = sorting_variable_data,
+    id_keys = "gvkey",
+    ff_adjustment = TRUE
+  ) |>
+  select(
+    date,
+    permno,
+    exchange,
+    siccd,
+    ret_excess,
+    mktcap_lag,
+    asset_growth,
+    ib
+  ) |>
+  filter(date >= date_start + months(12) + months(18))
+\end{verbatim}
+
+The filter drops the first year, which only serves to compute growth rates, and the following 18 months, in which the lagged signal is not yet available. The columns \texttt{siccd} and \texttt{ib} support the sample filters.
+
+Figure \ref{fig:ag-percentiles} shows the 33rd, 50th, and 66th cross-sectional percentiles of asset growth over time in the resulting panel; both the median and the dispersion across firms vary substantially over the sample.
+
+\begin{figure}
+\includegraphics[width=1\linewidth,alt={Time-series line plot of the 33rd, 50th, and 66th percentiles of cross-sectional asset growth, expressed as annual percentage growth in total assets.}]{tidyfinance_files/figure-latex/ag-percentiles-1} \caption{Selected percentiles (33rd, 50th, 66th) of cross-sectional asset growth over time. The y-axis reports annual growth in total assets in percent. Both the median and the dispersion across firms vary substantially over the sample. Sample: 1974--2024.}\label{fig:ag-percentiles}
+\end{figure}
+
+With the sorting variable constructed and merged onto the monthly stock panel, we now turn to portfolio sorts, the mechanism that translates firm-level characteristics into tradable factor returns.
+
+\subsection{Portfolio sorting}\label{sec:portfolio-sorts}
+
+In portfolio sorts, stocks are ranked each period by their sorting variable and divided into portfolios. Portfolio returns are equal-weighted or value-weighted averages of constituent stock returns. The long-short factor return is the difference between the extreme portfolios. For asset growth, the relevant spread is bottom minus top, reflecting the negative premium documented by \citet{cooper.2008}. The construction involves several methodological choices: which stocks enter the universe, how many portfolios to form, which exchange determines the breakpoints, the weighting scheme, and the rebalancing frequency.
+
+\texttt{implement\_portfolio\_sort()} exposes all of these choices through a single function call. It takes the panel data, one or two sorting variables, a sorting method, and a \texttt{portfolio\_sort\_options} object that bundles two configuration layers: \texttt{filter\_options()} controls which observations enter the breakpoint and return computation (for example, excluding financial firms or stocks below a minimum price), and \texttt{breakpoint\_options()} controls how portfolios are formed (number of portfolios, exchange universe, bunching). Internally, the function applies the sample filters and then calls \texttt{compute\_portfolio\_returns()}, which produces the time series of portfolio returns. A subsequent call to \texttt{compute\_long\_short\_returns()} constructs the long-short portfolio.
+
+\texttt{compute\_portfolio\_returns()} itself rests on two lower-level helpers, \texttt{compute\_breakpoints()} for quantile cutoffs and \texttt{assign\_portfolio()} for mapping each stock-month to a portfolio number. Both are exported, so researchers who need finer control can call them directly rather than through the wrapper. The two examples below use \texttt{implement\_portfolio\_sort()} throughout.
+
+\subsubsection{Baseline specification (univariate sorts)}\label{sec:baseline-sorts}
+
+The simplest call to \texttt{implement\_portfolio\_sort()} requires only a \texttt{portfolio\_sort\_options} object that specifies how to form the breakpoints. In a univariate sort, stocks are ranked on a single characteristic. We illustrate using asset growth as the sorting variable, forming quintile portfolios with breakpoints computed from NYSE-listed stocks only, and rebalancing annually in July.
+
+\begin{verbatim}
+options_baseline <- portfolio_sort_options(
+  breakpoint_options_main = breakpoint_options(
+    n_portfolios = 5,
+    breakpoints_exchanges = "NYSE"
+  )
+)
+\end{verbatim}
+
+\begin{verbatim}
+portfolio_returns <- implement_portfolio_sort(
+  data = sorting_data,
+  sorting_variables = "asset_growth",
+  sorting_method = "univariate",
+  rebalancing_month = 7,
+  portfolio_sort_options = options_baseline
+)
+\end{verbatim}
+
+Apart from setting five portfolios, NYSE breakpoints, and \texttt{rebalancing\_month\ =\ 7}, every other choice point falls back to the package default: a cap-weight cutoff at the 80th percentile of NYSE market capitalization for the capped value-weighted return, no minimum portfolio size, and no smooth bunching. Setting \texttt{rebalancing\_month\ =\ 7} reforms the portfolios each July and holds them for twelve months. July is the month in which \texttt{ff\_adjustment\ =\ TRUE} makes a new fiscal-year value available.
+
+\texttt{implement\_portfolio\_sort()} returns one row per portfolio-month with the value-weighted (VW), equal-weighted (EW), and capped value-weighted (VWC) returns. \texttt{compute\_long\_short\_returns()} with \texttt{direction\ =\ "bottom\_minus\_top"} turns them into the factor, long low-AG and short high-AG stocks.
+
+\begin{verbatim}
+factor_returns_ag <- portfolio_returns |>
+  compute_long_short_returns(direction = "bottom_minus_top")
+\end{verbatim}
+
+Table \ref{tab:univariate-sort-ag} summarizes the time series of each quintile across all three weighting schemes, with the long-short portfolio appended as the final row.
+
+\begin{verbatim}
+return_summary <- function(data) {
+  data |>
+    drop_na() |>
+    summarize(
+      across(
+        c(ret_excess_vw, ret_excess_ew, ret_excess_vw_capped),
+        list(
+          mean = \(x) mean(x) * 12,
+          tstat = \(x) mean(x) / (sd(x) / sqrt(n()))
+        ),
+        .names = "{.col}_{.fn}"
+      ),
+      .groups = "drop"
+    )
+}
+univariate_sort_table <- bind_rows(
+  portfolio_returns |>
+    group_by(portfolio) |>
+    return_summary() |>
+    mutate(portfolio = as.character(portfolio)),
+  factor_returns_ag |>
+    return_summary() |>
+    mutate(portfolio = "L/S")
+)
+\end{verbatim}
+
+\begin{table}
+
+\caption{\label{tab:univariate-sort-ag}Time-series averages of annualized monthly excess returns for asset growth quintile portfolios. Portfolios are formed annually in July using NYSE breakpoints. Means are annualized (multiplied by 12). The $t$-statistic tests whether the mean monthly excess return differs from zero. Capped value-weighted caps market capitalization at the 80th percentile of NYSE stocks. The L/S row is the long-short portfolio (bottom minus top quintile). Mean returns decline from the lowest to the highest asset growth quintile, so the long-short portfolio earns a positive premium. Sample: 1974--2024.}
+\centering
+\begin{tabular*}{\linewidth}[t]{@{\extracolsep{\fill}}lrrrrrr}
+\toprule
+ & \multicolumn{2}{c}{Value-weighted} & \multicolumn{2}{c}{Equal-weighted} & \multicolumn{2}{c}{Capped value-weighted} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+Portfolio & Mean & $t$-statistic & Mean & $t$-statistic & Mean & $t$-statistic\\
+\midrule
+1 & 0.110 & 4.586 & 0.148 & 4.299 & 0.113 & 4.302\\
+2 & 0.094 & 4.600 & 0.129 & 5.128 & 0.104 & 4.627\\
+3 & 0.085 & 4.034 & 0.122 & 4.986 & 0.103 & 4.594\\
+4 & 0.086 & 3.804 & 0.114 & 4.373 & 0.098 & 4.090\\
+5 & 0.075 & 2.675 & 0.055 & 1.651 & 0.069 & 2.306\\
+L/S & 0.035 & 2.321 & 0.093 & 7.583 & 0.043 & 3.451\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The value-weighted long-short portfolio earns 3.5\% per year (\(t\)-statistic of 2.32). The sign matches \citet{cooper.2008}, which we discuss more below. The equal-weighted spread is considerably larger, which indicates that the effect is stronger among the small stocks that equal weighting emphasizes. Mean returns decline from the lowest to the highest AG quintile under all three weighting schemes, monotonically for equal and capped value weights and with nearly equal third and fourth quintiles for value weights. A single function call thus recovers the negative relation between asset growth and subsequent returns from raw WRDS data.
+
+\subsubsection{Customized specification (bivariate sorts)}\label{sec:customized-sorts}
+
+The baseline specification above takes nearly every package default and runs a univariate sort to form long-short portfolios. The customized specification below changes both: it overrides several of those defaults through \texttt{portfolio\_sort\_options} and moves from sorting on one variable to sorting on two.
+
+We adopt a specification that combines, in a single call to \texttt{implement\_portfolio\_sort()}, the universe restrictions and breakpoint conventions used in many empirical studies: exclude financials and utilities, exclude firms with non-positive earnings, ignore the smallest 20\% of NYSE-listed firms when computing breakpoints, form quintiles on AG within size buckets, use NYSE-only breakpoints, rebalance annually in July, and require at least ten constituents per portfolio.
+
+Bivariate sorts control for a second variable, typically firm size (\texttt{mktcap\_lag}), when forming portfolios on the main characteristic. We use the dependent variant introduced in Figure \ref{fig:illustrate-portfolio-helper}: stocks are first split into size buckets, then sorted into asset growth portfolios within each bucket, with returns averaged across the size dimension.
+
+\begin{verbatim}
+options_customized <- portfolio_sort_options(
+  filter_options = filter_options(
+    exclude_financials = TRUE,
+    exclude_utilities = TRUE,
+    exclude_negative_earnings = TRUE
+  ),
+  breakpoint_options_main = breakpoint_options(
+    n_portfolios = 5,
+    breakpoints_exchanges = "NYSE",
+    breakpoints_min_size_threshold = 0.2
+  ),
+  breakpoint_options_secondary = breakpoint_options(
+    n_portfolios = 2,
+    breakpoints_exchanges = "NYSE"
+  )
+)
+\end{verbatim}
+
+\begin{verbatim}
+portfolio_returns_customized <- implement_portfolio_sort(
+  data = sorting_data,
+  sorting_variables = c("asset_growth", "mktcap_lag"),
+  sorting_method = "bivariate-dependent",
+  rebalancing_month = 7,
+  portfolio_sort_options = options_customized,
+  min_portfolio_size = 10,
+  quiet = TRUE
+)
+factor_returns_customized <- portfolio_returns_customized |>
+  compute_long_short_returns(direction = "bottom_minus_top")
+\end{verbatim}
+
+A single options object (\texttt{options\_customized}) bundles the filter and breakpoint choices that distinguish this specification from the baseline; nothing in the surrounding pipeline changes. Setting \texttt{quiet\ =\ TRUE} suppresses the messages that report how many observations each filter drops. With annual rebalancing, the screens apply in the formation month only, so a stock that, for example, reports a loss after formation keeps its returns until the portfolios are reformed. \texttt{filter\_options(timing\ =\ "every\_period")} applies the screens in every month instead, but this uses information that is not available at formation and the package warns about it.
+
+For comparison, we also include a bivariate-dependent sort that uses the default filters and breakpoint conventions, so the only difference from the baseline is the addition of size control. The long-short returns from that specification are appended to the customized one in Table \ref{tab:customized-comparison}.
+
+\begin{verbatim}
+options_bivariate <- portfolio_sort_options(
+  breakpoint_options_main = breakpoint_options(
+    n_portfolios = 5,
+    breakpoints_exchanges = "NYSE"
+  ),
+  breakpoint_options_secondary = breakpoint_options(
+    n_portfolios = 2,
+    breakpoints_exchanges = "NYSE"
+  )
+)
+portfolio_returns_bivariate <- implement_portfolio_sort(
+  data = sorting_data,
+  sorting_variables = c("asset_growth", "mktcap_lag"),
+  sorting_method = "bivariate-dependent",
+  rebalancing_month = 7,
+  portfolio_sort_options = options_bivariate
+)
+factor_returns_bivariate <- portfolio_returns_bivariate |>
+  compute_long_short_returns(direction = "bottom_minus_top")
+\end{verbatim}
+
+Table \ref{tab:customized-comparison} also reports two sensitivity checks of the baseline, each a one-argument change. The first drops \texttt{ff\_adjustment} and uses a plain lag window instead: each month receives the most recent fiscal-year value observed 7 to 18 months earlier, so each firm updates seven months after its own fiscal year-end rather than in July. The second caps market capitalization at the 80th percentile of all stocks instead of NYSE stocks, which only affects the capped value-weighted returns.
+
+\begin{verbatim}
+sorting_data_window <- crsp_monthly |>
+  join_lagged_values(
+    new_data = sorting_variable_data,
+    id_keys = "gvkey",
+    min_lag = months(7),
+    max_lag = months(18)
+  ) |>
+  filter(date >= date_start + months(12) + months(18))
+
+factor_returns_window <- implement_portfolio_sort(
+  data = sorting_data_window,
+  sorting_variables = "asset_growth",
+  sorting_method = "univariate",
+  rebalancing_month = 7,
+  portfolio_sort_options = options_baseline
+) |>
+  compute_long_short_returns(direction = "bottom_minus_top")
+
+factor_returns_all_cap <- implement_portfolio_sort(
+  data = sorting_data,
+  sorting_variables = "asset_growth",
+  sorting_method = "univariate",
+  rebalancing_month = 7,
+  portfolio_sort_options = options_baseline,
+  cap_weight_exchanges = NULL
+) |>
+  compute_long_short_returns(direction = "bottom_minus_top")
+\end{verbatim}
+
+Table \ref{tab:customized-comparison} decomposes the customized premium into two layers. Adding the size-controlled bivariate sort alone (the bivariate-only row) barely moves the annualized premium, from 3.5\% to 3.6\%, but raises the \(t\)-statistic from 2.32 to 3.06, because the size-controlled spread is less volatile. Layering the filter set and the 20\% breakpoint threshold on top lowers the premium to 2.6\% with a \(t\)-statistic of 1.89, which is no longer significant at the 5\% level: removing financials, utilities, and loss-making firms and computing breakpoints without the smallest 20\% of NYSE firms weakens the spread. In the sensitivity checks, the plain lag window gives a value-weighted premium of 3.4\% (\(t\)-statistic of 2.31) instead of 3.5\%, and capping at the all-stock percentile changes the capped value-weighted premium from 4.3\% (\(t\)-statistic of 3.45) to 4.8\% (\(t\)-statistic of 4.08). Across the three main specifications, the spread has the sign of the negative AG premium in \citet{cooper.2008}, but is considerably smaller than their annual value-weighted long-short premium of about 12.6\% over July 1968 to June 2003, which is based on deciles rather than quintiles.\footnote{\citet{cooper.2008} sort into deciles.}
+
+\begin{table}
+
+\caption{\label{tab:customized-comparison}Comparison of long-short asset growth returns across three specifications and two sensitivity checks of the baseline. The baseline is a univariate sort with NYSE breakpoints and no filters. The bivariate-only specification adds a dependent bivariate sort on size to the baseline but otherwise keeps the same universe and breakpoints. The customized specification adds the filter set (financials, utilities, non-positive earnings) and a 20\% size threshold on the breakpoints. The last two rows change one choice of the baseline: a 7-to-18-month lag window instead of the Fama-French timing, and a cap at the 80th percentile of all stocks instead of NYSE stocks. All rows use annual July rebalancing; means are annualized value-weighted (VW) and capped value-weighted (VWC) excess returns. Across the three main specifications, the spread has the sign of the negative asset growth premium, but its size and significance depend on the construction choices. Sample: 1974--2024.}
+\centering
+\begin{tabular*}{\linewidth}[t]{@{\extracolsep{\fill}}lrrrr}
+\toprule
+Specification & VW mean & VW $t$ & VWC mean & VWC $t$\\
+\midrule
+Baseline (univariate, no filters) & 0.035 & 2.321 & 0.043 & 3.451\\
+Bivariate only (size-controlled, no filters) & 0.036 & 3.064 & 0.039 & 3.437\\
+Customized (size-controlled, filtered) & 0.026 & 1.892 & 0.033 & 2.667\\
+Baseline, 7-to-18-month window & 0.034 & 2.306 & 0.044 & 3.467\\
+Baseline, all-stock cap & 0.035 & 2.321 & 0.048 & 4.084\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The lower-level functions in Table \ref{tab:functions} share their arguments with \texttt{implement\_portfolio\_sort()}, so researchers can unroll the wrapper when custom logic applies at one stage only, for example, breakpoints computed within each industry or from a trailing window.
+
+\subsubsection{Staggered rebalancing}\label{sec:staggered}
+
+Some factors are built with \emph{staggered} rebalancing instead of a single annual or monthly formation date: portfolios are formed every month, and each cohort is held for \(K\) months, so that \(K\) overlapping cohorts are held at any time. \citet{jegadeesh.1993} construct momentum this way. Their \(J\)/\(K\) strategies sort stocks on the past \(J\)-month return and hold each cohort for \(K\) months. In \CRANpkg{tidyfinance}, the \texttt{holding\_period} argument sets \(K\). We compute the six-month momentum signal on calendar months with \texttt{compute\_rolling\_value()}, which requires all six months to be observed, and lag it by one month, so that the signal of month \(t\) uses returns up to month \(t-1\) only.
+
+\begin{verbatim}
+momentum_data <- crsp_monthly |>
+  arrange(permno, date) |>
+  group_by(permno) |>
+  mutate(
+    momentum = compute_rolling_value(
+      pick(date, ret),
+      \(x) prod(1 + x$ret) - 1,
+      periods = 6
+    )
+  ) |>
+  ungroup() |>
+  add_lagged_columns(cols = "momentum", lag = months(1), by = "permno")
+\end{verbatim}
+
+We then form decile portfolios on NYSE breakpoints and vary the holding period over \(K \in \{1, 3, 6, 12\}\) months, where \(K = 1\) is plain monthly rebalancing.
+
+\begin{verbatim}
+options_momentum <- portfolio_sort_options(
+  breakpoint_options_main = breakpoint_options(
+    n_portfolios = 10,
+    breakpoints_exchanges = "NYSE"
+  )
+)
+momentum_returns <- tibble(holding_period = c(1, 3, 6, 12)) |>
+  mutate(
+    factor_returns = purrr::map(
+      holding_period,
+      \(k) {
+        implement_portfolio_sort(
+          data = momentum_data,
+          sorting_variables = "momentum_lag",
+          sorting_method = "univariate",
+          holding_period = k,
+          portfolio_sort_options = options_momentum,
+          quiet = TRUE
+        ) |>
+          compute_long_short_returns(direction = "top_minus_bottom")
+      }
+    )
+  )
+\end{verbatim}
+
+\begin{table}
+
+\caption{\label{tab:momentum}Long-short momentum returns with staggered rebalancing. Stocks are sorted into deciles on their lagged six-month return ($J = 6$) using NYSE breakpoints, and each monthly cohort is held for $K$ months; $K = 1$ is monthly rebalancing. The long-short portfolio buys the top decile (winners) and sells the bottom decile (losers). Means are annualized equal-weighted (EW) and value-weighted (VW) excess returns. Only the holding period differs across rows, and it changes the size of the momentum premium. Sample: 1972--2024.}
+\centering
+\begin{tabular*}{\linewidth}[t]{@{\extracolsep{\fill}}rrrrr}
+\toprule
+Holding period $K$ & EW mean & EW $t$ & VW mean & VW $t$\\
+\midrule
+1 & -0.010 & -0.314 & 0.035 & 0.995\\
+3 & 0.051 & 1.719 & 0.069 & 2.139\\
+6 & 0.069 & 2.514 & 0.088 & 3.095\\
+12 & 0.044 & 2.002 & 0.068 & 2.958\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Table \ref{tab:momentum} shows that the holding period matters. With monthly rebalancing (\(K = 1\)), the equal-weighted momentum spread is -1.0\% per year (\(t\)-statistic of -0.31). Holding six overlapping cohorts, as in \citet{jegadeesh.1993}, raises it to 6.9\% (\(t\)-statistic of 2.51), and the value-weighted spread to 8.8\% (\(t\)-statistic of 3.10). The signal, the breakpoints, and the rest of the call are identical across rows; only \texttt{holding\_period} changes.
+
+\subsubsection{Asset pricing tests}\label{sec:fama-macbeth}
+
+A long-short return is one summary of whether asset growth predicts the cross-section of returns. A complementary view comes from Fama-MacBeth regressions \citep{fama.1973}, which estimate the average risk premium associated with a characteristic after running cross-sectional regressions period by period. \CRANpkg{tidyfinance} implements the standard procedure in \texttt{estimate\_fama\_macbeth()}, which takes a panel and a model formula, fits one cross-sectional ordinary least squares (OLS) regression per period, and aggregates the period-level coefficients into average risk premia with \citet{newey.1987} standard errors. By default, these are the standard errors of \texttt{NeweyWest()} from \CRANpkg{sandwich} \citep{zeileis.2004}: the time series of coefficients is prewhitened with a first-order vector autoregression, and the bandwidth is selected automatically following \citet{newey.1994}.
+
+Here, we winsorize the AG signal at the 1st and 99th percentiles to keep extreme observations from dominating the cross-sectional regressions and pair it with log market capitalization as a size control and the lagged six-month momentum signal.
+
+\begin{verbatim}
+fm_data <- sorting_data |>
+  left_join(
+    momentum_data |>
+      select(permno, date, momentum_lag),
+    join_by(permno, date)
+  ) |>
+  drop_na(asset_growth, mktcap_lag, momentum_lag, ret_excess) |>
+  group_by(date) |>
+  mutate(
+    asset_growth = winsorize(x = asset_growth, cut = 0.01),
+    log_mktcap = log(mktcap_lag)
+  ) |>
+  ungroup()
+\end{verbatim}
+
+\begin{verbatim}
+fm_results <- estimate_fama_macbeth(
+  data = fm_data,
+  model = "ret_excess ~ asset_growth + log_mktcap + momentum_lag"
+)
+\end{verbatim}
+
+\begin{table}
+
+\caption{\label{tab:fama-macbeth}Fama-MacBeth regression of monthly excess returns on lagged asset growth, lagged log market capitalization, and lagged six-month momentum. Coefficients are time-series averages of monthly cross-sectional OLS estimates; standard errors are Newey and West (1987) with first-order vector autoregressive prewhitening and the automatic bandwidth of Newey and West (1994). The intercept and slopes on the right-hand-side variables are reported on the monthly scale. The negative slope on asset growth matches the portfolio-sort evidence after controlling for size and momentum. Sample: 1974--2024.}
+\centering
+\begin{tabular*}{\linewidth}[t]{@{\extracolsep{\fill}}lrrrr}
+\toprule
+Variable & Risk premium & SE & $t$-statistic & N (months)\\
+\midrule
+Intercept & 0.0129 & 0.0044 & 2.9287 & 606\\
+Asset growth & -0.0050 & 0.0008 & -6.5511 & 606\\
+Log market cap & -0.0010 & 0.0004 & -2.3369 & 606\\
+Momentum & -0.0029 & 0.0021 & -1.3524 & 606\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The negative slope on \texttt{asset\_growth} in Table \ref{tab:fama-macbeth} lines up with the long-short evidence in Table \ref{tab:univariate-sort-ag} and Table \ref{tab:customized-comparison}: high-AG firms earn lower subsequent returns, conditional on size and momentum. As an external benchmark, \citet[Table III, Panel A, Model 1]{cooper.2008} report a Fama-MacBeth slope on annual asset growth of \(-0.0922\) (\(t\)-statistic of \(-6.52\)). Dividing by 12 gives a rough monthly counterpart of -0.0077 \((=-0.0922/12)\). The comparison is only indicative, because \citet{cooper.2008} regress annual returns and include additional controls.\footnote{\citet{cooper.2008} additionally control for book-to-market and 36-month past returns.} Switching to \texttt{vcov\ =\ "iid"} or supplying \texttt{vcov\_options\ =\ list(lag\ =\ 6,\ prewhite\ =\ FALSE)} would change the standard-error treatment without altering the rest of the call, and adding further regressors (e.g., a beta estimate from \texttt{estimate\_betas()}, a profitability measure, an idiosyncratic-volatility control) is a one-line extension to the model formula. The same function therefore covers the standard cross-sectional asset pricing test that complements the portfolio-sort evidence used throughout the rest of the paper.
+
+\section{Summary and discussion}\label{sec:summary}
+
+Empirical asset pricing depends on dozens of construction choices that no consensus pins down. \CRANpkg{tidyfinance} makes those choices first-class objects in the workflow: each is an argument, each has a documented default, each can be varied without rebuilding the pipeline. Disagreements over construction become empirical questions, not implicit assumptions buried in code.
+
+We maintain and extend the package on CRAN. Unit tests cover all functions, with 100\% code coverage reported by \href{https://app.codecov.io/gh/tidy-finance/r-tidyfinance}{Codecov}, and each release passes R CMD check on the latest macOS, Windows, and Ubuntu. A scheduled GitHub Actions workflow refreshes the companion risk-free rate on Hugging Face.
+
+Companion materials at \href{https://tidy-finance.org}{tidy-finance.org} use \CRANpkg{tidyfinance} in open coursework for undergraduate and graduate finance and asset pricing in R. The site also hosts a reviewed channel through which researchers can publish replications and new construction routines, so the catalog of factors and conventions can grow with the literature.
+
+\section*{Computational details}\label{computational-details}
+\addcontentsline{toc}{section}{Computational details}
+
+We obtained the results in this paper using R 4.6.1 with the following packages: \CRANpkg{tidyfinance} 1.1.0 \citep{tidyfinance}, \CRANpkg{dplyr} 1.2.1 \citep{dplyr}, \CRANpkg{tidyr} 1.3.2 \citep{tidyr}, \CRANpkg{ggplot2} 4.0.3 \citep{ggplot2}, \CRANpkg{lubridate} 1.9.5 \citep{lubridate}, and \CRANpkg{purrr} 1.2.2 \citep{purrr}. Tables use \CRANpkg{knitr} 1.51 \citep{knitr}, and \CRANpkg{rmarkdown} 2.31 \citep{rmarkdown} renders the manuscript. We install development versions of \CRANpkg{tidyfinance} with \CRANpkg{remotes} 2.5.0 \citep{remotes}. Figures additionally use \CRANpkg{scales} 1.4.0 \citep{scales} and \CRANpkg{patchwork} 1.3.2 \citep{patchwork}. CRAN hosts R and all packages at \url{https://CRAN.R-project.org/}. \CRANpkg{renv} 1.2.3 \citep{renv} ensures full reproducibility of the computational environment. Reproducing the factor return data requires an institutional subscription to WRDS, as the underlying CRSP and Compustat data are proprietary and cannot be redistributed.
+
+Calling \texttt{rmarkdown::render("tidyfinance.Rmd")} renders the manuscript with WRDS data or pseudo data (Section \hyperref[sec:ag]{4}). In the last render, running its code took 9 minutes or less. Timings reported here are obtained on macOS 26.6.2 with a 12-core processor running R 4.6.1; WRDS extracts are not pre-cached, so this figure includes the time to download the underlying CRSP and Compustat panels.
+
+We publish all code, data workflows, and documentation at \url{https://github.com/tidy-finance/paper-factor-construction}. The code is released under the MIT License, which is compatible with the GNU General Public License (GPL).
+
+\section*{Acknowledgments}\label{acknowledgments}
+\addcontentsline{toc}{section}{Acknowledgments}
+
+We thank the editor, Emi Tanaka, and two anonymous referees for their thoughtful comments. Stefan Voigt is grateful to the Danish Finance Institute for financial support.
+
+\bibliography{tidyfinance.bib}
+
+\address{%
+Christoph Frey\\
+Lancaster University\\%
+Management School, Bailrigg\\ Lancaster LA1 4YX, United Kingdom\\
+%
+%
+\textit{ORCiD: \href{https://orcid.org/0000-0002-9937-0903}{0000-0002-9937-0903}}\\%
+\href{mailto:christoph.frey@gmail.com}{\nolinkurl{christoph.frey@gmail.com}}%
+}
+
+\address{%
+Christoph Scheuch\\
+Humboldt University of Berlin\\%
+School of Business and Economics, Dorotheenstraße 1\\ 10099 Berlin, Germany\\
+%
+%
+\textit{ORCiD: \href{https://orcid.org/0009-0004-0423-6819}{0009-0004-0423-6819}}\\%
+\href{mailto:christoph.scheuch@hu-berlin.de}{\nolinkurl{christoph.scheuch@hu-berlin.de}}%
+}
+
+\address{%
+Stefan Voigt\\
+University of Copenhagen, Danish Finance Institute\\%
+Department of Economics, Øster Farimagsgade 5\\ 1353 Copenhagen K, Denmark\\
+%
+%
+\textit{ORCiD: \href{https://orcid.org/0000-0001-5619-3161}{0000-0001-5619-3161}}\\%
+\href{mailto:stefan.voigt@econ.ku.dk}{\nolinkurl{stefan.voigt@econ.ku.dk}}%
+}
+
+\address{%
+Patrick Weiss\\
+Reykjavík University\\%
+Department of Business and Economics, Menntavegur 1\\ 102 Reykjavík, Iceland\\
+%
+%
+\textit{ORCiD: \href{https://orcid.org/0000-0002-9282-5872}{0000-0002-9282-5872}}\\%
+\href{mailto:patrickw@ru.is}{\nolinkurl{patrickw@ru.is}}%
+}
